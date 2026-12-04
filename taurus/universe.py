@@ -988,7 +988,7 @@ class UniverseDef:
         # statement download.  v2 entries carry sector="Unknown" for 68% to 91%
         # of the non-US names — a quota refusal cached as a measurement — and
         # must not be reused.
-        _key = f"fundamentals_{self.config.name}_v3"
+        _key = f"fundamentals_{self.config.name}_v4"   # v4: trend growth columns
         cached = _cache_load(_key, cfg)
         if cached is not None:
             return cached

@@ -818,6 +818,36 @@ def _fetch_single_fundamental(ticker: str) -> dict:
                 return float(sq.iloc[0]) * (4.0 / len(sq))
             return np.nan
 
+        def _trend(statement: str, names):
+            """
+            Annualised trend growth of an annual series, and how many years it
+            rests on.
+
+            The whole annual statement is already downloaded — _frame fetches
+            it and _flow keeps only iloc[0]. So three to five years of history
+            cost nothing extra; they were being thrown away. That matters
+            because the alternatives are worse: reinvestment read off cash
+            flow returns 0.5% growth for the S&P 500, and a single year off a
+            cyclical base returns +48% for Real Estate against -4% equity
+            growth in the same sector.
+
+            Log-linear OLS rather than a CAGR between endpoints, which rests
+            entirely on the first and last year and inherits whatever was
+            unusual about either. Non-positive values are dropped: the log of
+            a loss does not exist, and a company that swung through zero has
+            no trend growth worth projecting.
+            """
+            s = _series(_frame(statement), names)
+            if s is None or len(s) < 3:
+                return np.nan, 0
+            v = [float(x) for x in s.values if x == x and float(x) > 0]
+            if len(v) < 3:
+                return np.nan, len(v)
+            y = np.log(np.array(v[::-1]))          # oldest first
+            x = np.arange(len(y), dtype=float)
+            pente = float(np.polyfit(x, y, 1)[0])
+            return float(np.exp(pente) - 1.0), len(y)
+
         def _flow_prev(statement: str, names):
             """The same item one year earlier, for a growth or trend measure."""
             sa = _series(_frame(statement), names)
@@ -917,6 +947,20 @@ def _fetch_single_fundamental(ticker: str) -> dict:
         # ── Free cash flow (twelve months) ───────────────────────────────── #
         op_cf = _flow("cashflow", ["Operating Cash Flow",
                                    "Cash Flow From Continuing Operating Activities"])
+        # Trend growth, from the annual columns already in hand. Three
+        # series because they fail differently: revenue is the cleanest but
+        # says nothing about margin, EBIT carries the margin and is noisier,
+        # equity compounds what is actually retained but is cut into by
+        # buybacks. Which one the valuation leans on is its choice; the job
+        # here is to record all three with the number of years behind each.
+        rec["g_revenue"], rec["g_revenue_n"] = _trend(
+            "income_stmt", ["Total Revenue", "Operating Revenue"])
+        rec["g_ebit"], rec["g_ebit_n"] = _trend(
+            "income_stmt", ["EBIT", "Operating Income"])
+        rec["g_equity"], rec["g_equity_n"] = _trend(
+            "balance_sheet", ["Stockholders Equity",
+                              "Total Equity Gross Minority Interest"])
+
         capex = _flow("cashflow", ["Capital Expenditure"])
         if op_cf == op_cf and capex == capex:
             rec["fcf"] = op_cf - abs(capex)
@@ -933,7 +977,9 @@ def _fetch_single_fundamental(ticker: str) -> dict:
                   "cash", "ebit", "ebitda", "interest_expense", "revenue",
                   "net_income_common", "normalized_income", "net_income_prev",
                   "effective_tax_rate", "tax_rate", "roe", "roe_normalized",
-                  "book_per_share", "shares_outstanding", "fcf"):
+                  "book_per_share", "shares_outstanding", "fcf",
+                  "g_revenue", "g_revenue_n", "g_ebit", "g_ebit_n",
+                  "g_equity", "g_equity_n"):
         rec.setdefault(field, np.nan)
     # sector / industry are deliberately NOT defaulted here — see above.
     rec.setdefault("equity_negative", False)
