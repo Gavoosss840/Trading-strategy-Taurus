@@ -812,6 +812,162 @@ def intrinsic_equity_value(row, sector_cfg: dict, rf: float, beta_asset: float,
     return float(value), ""
 
 
+def sector_reinvestment(fundamentals: pd.DataFrame) -> Dict[str, float]:
+    """
+    Median reinvestment rate per sector: 1 - FCF / NOPAT.
+
+    This is what lets a DCF reach the names that have EBIT but not the
+    separate depreciation, capital expenditure and working-capital lines a
+    textbook free-cash-flow build needs — which is most of the book outside
+    the United States. Where both EBIT and free cash flow exist the
+    conversion is measured; where only EBIT exists the sector's conversion is
+    applied. It is the same move the calibration already makes for
+    persistence: measure per sector, apply per company.
+
+    A company-specific number would be better. This is the honest second
+    best, and it is a sector average applied to a company, which is worth
+    remembering when reading a single name's price.
+    """
+    if fundamentals is None or fundamentals.empty:
+        return {}
+    cols = {"ebit", "fcf", "sector"}
+    if not cols.issubset(fundamentals.columns):
+        return {}
+
+    tax = fundamentals.get("effective_tax_rate")
+    if tax is None:
+        tax = fundamentals.get("tax_rate")
+    tax = (pd.Series(0.25, index=fundamentals.index) if tax is None
+           else tax.fillna(0.25).clip(0.0, 0.60))
+    nopat = fundamentals["ebit"] * (1.0 - tax)
+
+    ok = (fundamentals["ebit"] > 0) & nopat.gt(0) & fundamentals["fcf"].notna()
+    if ok.sum() < 5:
+        return {}
+    taux = 1.0 - (fundamentals.loc[ok, "fcf"] / nopat[ok])
+    taux = taux.replace([np.inf, -np.inf], np.nan).dropna().clip(0.0, 0.90)
+
+    out: Dict[str, float] = {}
+    sect = fundamentals.loc[taux.index, "sector"].fillna("Unknown")
+    for s, idx in sect.groupby(sect).groups.items():
+        v = taux.reindex(idx).dropna()
+        if len(v) >= 3:
+            out[str(s)] = float(v.median())
+    if out:
+        out["__global__"] = float(taux.median())
+    return out
+
+
+def dcf_equity_value(row, wacc: float, reinvestment: float, rf: float,
+                     horizon: int = 10) -> Tuple[float, float, str]:
+    """
+    Equity value from a discounted free cash flow to the firm.
+
+    Returns (equity value, terminal share of firm value, reason if nan).
+
+        NOPAT  = EBIT x (1 - tax)
+        FCFF   = NOPAT x (1 - reinvestment)
+        g      = ROIC x reinvestment          -- growth it can actually fund
+        terminal: Gordon on year h+1, with the reinvestment that perpetual
+                  growth requires at a return equal to the cost of capital,
+                  i.e. no excess return survives into perpetuity.
+
+    Why this and not the residual-income closed form already here: that form
+    holds the capital base CONSTANT, so it credits no growth at all. Measured
+    on the S&P 500 it returns roughly book value — median intrinsic value
+    0.33x market cap against a median price-to-book of 3.54x. As a ranking it
+    is sound and that is what it was built for. As an absolute price it says
+    the median large-cap American company should fall by two thirds, which no
+    target price can be built on.
+
+    The terminal share is returned because it is usually most of the answer.
+    A price whose value is 85% terminal is a statement about perpetual growth
+    with some arithmetic attached, and whoever reads the price should see
+    that number next to it.
+    """
+    ebit = float(row.get("ebit", np.nan))
+    if not (ebit == ebit):
+        return np.nan, np.nan, "no EBIT"
+    if ebit <= 0:
+        return np.nan, np.nan, "EBIT not positive"
+
+    tax = float(row.get("effective_tax_rate", row.get("tax_rate", 0.25)) or 0.25)
+    tax = float(np.clip(tax, 0.0, 0.60))
+    nopat = ebit * (1.0 - tax)
+    if nopat <= 0:
+        return np.nan, np.nan, "NOPAT not positive"
+
+    reinv = float(np.clip(reinvestment, 0.0, 0.90))
+    r0 = roic(row)
+    if not (r0 == r0):
+        r0 = wacc                            # no ROIC: assume no excess return
+    r0 = float(np.clip(r0, 0.0, 0.60))
+    g = float(np.clip(r0 * reinv, 0.0, 0.25))
+
+    # Perpetual growth cannot exceed the economy. The risk-free rate stands
+    # in for nominal growth, which is the usual discipline and stops the
+    # terminal value running away.
+    g_inf = float(np.clip(min(g, rf), 0.0, max(rf, 0.0)))
+    if wacc <= g_inf + 0.005:
+        return np.nan, np.nan, "cost of capital not above perpetual growth"
+
+    fcff0 = nopat * (1.0 - reinv)
+    if fcff0 <= 0:
+        return np.nan, np.nan, "no free cash flow after reinvestment"
+
+    vp_explicite = 0.0
+    for t in range(1, horizon + 1):
+        vp_explicite += fcff0 * ((1.0 + g) ** t) / ((1.0 + wacc) ** t)
+
+    # Terminal: at a return on new capital equal to the cost of capital, the
+    # reinvestment perpetual growth needs is g_inf / wacc.
+    nopat_h1 = nopat * ((1.0 + g) ** (horizon + 1))
+    fcff_h1 = nopat_h1 * (1.0 - g_inf / wacc)
+    vt = fcff_h1 / (wacc - g_inf)
+    vp_terminale = vt / ((1.0 + wacc) ** horizon)
+    if vp_terminale < 0:
+        return np.nan, np.nan, "negative terminal value"
+
+    vf = vp_explicite + vp_terminale
+    if not (vf == vf) or vf <= 0:
+        return np.nan, np.nan, "firm value not positive"
+
+    dette = float(row.get("total_debt", 0.0) or 0.0)
+    cash = float(row.get("cash", 0.0) or 0.0)
+    capitaux = vf - (dette - cash)
+    if not (capitaux == capitaux):
+        return np.nan, np.nan, "equity value not computable"
+    part_t = vp_terminale / vf
+    return float(capitaux), float(part_t), ""
+
+
+def wacc_from_cost_of_equity(row, cost_of_equity: float, rf: float) -> float:
+    """
+    WACC from a cost of equity, the company's own debt and its own cost of debt.
+
+    Cost of debt is interest expense over total debt where both are present,
+    floored at the risk-free rate — a company does not borrow below the
+    sovereign — and capped, because an implied 40% coupon is a broken
+    denominator rather than a finding. Weights use market capitalisation,
+    not book equity, which is the whole point of a market-based discount rate.
+    """
+    dette = float(row.get("total_debt", 0.0) or 0.0)
+    mc = float(row.get("market_cap", np.nan))
+    if not (mc == mc and mc > 0):
+        return float(cost_of_equity)
+    if dette <= 0:
+        return float(cost_of_equity)
+
+    interets = float(row.get("interest_expense", np.nan) or np.nan)
+    rd = abs(interets) / dette if (interets == interets and dette > 0) else rf + 0.01
+    rd = float(np.clip(rd, rf, rf + 0.10))
+
+    tax = float(row.get("effective_tax_rate", row.get("tax_rate", 0.25)) or 0.25)
+    tax = float(np.clip(tax, 0.0, 0.60))
+    v = mc + dette
+    return float(cost_of_equity * mc / v + rd * (1.0 - tax) * dette / v)
+
+
 def valuation_screen(
     fundamentals: pd.DataFrame,
     calibration: dict,
