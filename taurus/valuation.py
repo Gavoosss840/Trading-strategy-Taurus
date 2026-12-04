@@ -571,6 +571,146 @@ def sector_asset_betas(
     return out
 
 
+FF5_DATASETS = {"US":     "F-F_Research_Data_5_Factors_2x3",
+                "Europe": "Europe_5_Factors",
+                "Japan":  "Japan_5_Factors"}
+FF5_PRICED = ("SMB", "HML", "RMW", "CMA")      # market handled separately
+_PREMIA_MEMO: Dict[str, pd.DataFrame] = {}
+
+
+def long_run_premia(cfg: TaurusConfig = DEFAULT_CONFIG) -> pd.DataFrame:
+    """
+    Annualised long-run premium per factor and region, shrunk across regions.
+
+    Returns a frame indexed by region with one column per factor, plus
+    <factor>_t columns carrying the t-statistic of the raw regional mean.
+
+    Why the full history and not the 42-month window the strategy regresses
+    on: a factor premium estimated over three and a half years is noise. HML
+    was largely negative across 2016-2026, so a window mean would LOWER the
+    cost of capital for value names — an artefact of the sample presented as
+    a risk premium.
+
+    Why shrunk: over its own 36 years Japan's market premium is +2.25% with a
+    standard error of 3.13%, t = 0.72. Used raw it would discount Japanese
+    equity at barely above the risk-free rate, inflate every Japanese
+    intrinsic value, and make the whole market look cheap. Only HML survives
+    t = 2 in Japan. So each regional estimate is pulled toward the pooled
+    mean in proportion to its own estimation variance,
+
+        w = tau^2 / (tau^2 + se^2),   premium = w * regional + (1 - w) * pooled
+
+    which is the same device as the Blume shrinkage already applied to betas.
+    tau^2, the dispersion between regions, is itself estimated from three
+    observations, so this is a reasonable correction and not an exact one.
+    """
+    key = "ff5_long_run_premia_v1"
+    if key in _PREMIA_MEMO:
+        return _PREMIA_MEMO[key]
+
+    from .data import _cache_load, _cache_save
+    cached = _cache_load(key, cfg)
+    if cached is not None:
+        _PREMIA_MEMO[key] = cached
+        return cached
+
+    from .universe import _download_ff5_region
+
+    brut, erreurs = {}, {}
+    for region, dataset in FF5_DATASETS.items():
+        try:
+            f = _download_ff5_region(dataset, "1900-01-01", "2100-01-01")
+        except Exception as e:
+            logger.warning("Long-run premia: %s unavailable (%s).", region, e)
+            continue
+        if f is None or len(f) == 0:
+            continue
+        brut[region], erreurs[region] = {}, {}
+        for c in ("Mkt-RF",) + FF5_PRICED:
+            if c not in f.columns:
+                continue
+            s = f[c].dropna()
+            if len(s) < 120:                     # ten years is the floor
+                continue
+            annees = len(s) / 12.0
+            brut[region][c] = float(s.mean() * 12.0)
+            erreurs[region][c] = float(s.std() * np.sqrt(12.0) / np.sqrt(annees))
+
+    if not brut:
+        logger.warning("Long-run premia: no region downloaded — "
+                       "the flat equity risk premium stays in use.")
+        return pd.DataFrame()
+
+    lignes = {}
+    for region in brut:
+        ligne = {}
+        for c in ("Mkt-RF",) + FF5_PRICED:
+            if c not in brut[region]:
+                continue
+            vals = [brut[r][c] for r in brut if c in brut[r]]
+            pooled = float(np.mean(vals))
+            tau2 = float(np.var(vals, ddof=1)) if len(vals) > 1 else 0.0
+            se2 = erreurs[region][c] ** 2
+            w = tau2 / (tau2 + se2) if (tau2 + se2) > 0 else 0.0
+            ligne[c] = w * brut[region][c] + (1.0 - w) * pooled
+            ligne[f"{c}_t"] = (brut[region][c] / erreurs[region][c]
+                               if erreurs[region][c] > 0 else np.nan)
+        lignes[region] = ligne
+    out = pd.DataFrame(lignes).T
+
+    _cache_save(key, out, cfg)
+    _PREMIA_MEMO[key] = out
+    logger.info("Long-run factor premia (shrunk, annualised): %s",
+                "  ".join(f"{r} mkt={out.loc[r, 'Mkt-RF']:.2%}"
+                          for r in out.index if "Mkt-RF" in out.columns))
+    return out
+
+
+def sector_factor_loadings(
+    returns: pd.DataFrame,
+    factors: pd.DataFrame,
+    fundamentals: pd.DataFrame,
+    cfg: TaurusConfig = DEFAULT_CONFIG,
+) -> Dict[str, Dict[str, float]]:
+    """
+    Median SMB/HML/RMW/CMA loading per sector.
+
+    Pooled at sector level for the same reason the market beta already is: a
+    42-month regression gives one stock five loadings, each too noisy to
+    price risk with. The market loading is NOT returned — it keeps its
+    existing path, unlevered to the sector then re-levered on the company's
+    own debt, so company leverage still enters through its own balance sheet.
+    """
+    from .factors import compute_ff5_alpha
+
+    if returns is None or factors is None or "sector" not in fundamentals.columns:
+        return {}
+    ff = compute_ff5_alpha(returns, factors, cfg)
+    if ff is None or ff.empty:
+        return {}
+
+    paires = [(f"beta_{c.lower()}", c) for c in FF5_PRICED]
+    paires = [(col, c) for col, c in paires if col in ff.columns]
+    if not paires:
+        return {}
+
+    sect = fundamentals["sector"].reindex(ff.index)
+    out: Dict[str, Dict[str, float]] = {}
+    for s, idx in sect.groupby(sect).groups.items():
+        bloc = ff.reindex(idx)
+        charges = {}
+        for col, c in paires:
+            v = bloc[col].replace([np.inf, -np.inf], np.nan).dropna()
+            if len(v) < 3:
+                continue
+            # A loading beyond +-3 on a priced factor is an estimation
+            # failure, not an exposure a real business carries.
+            charges[c] = float(np.clip(v.median(), -3.0, 3.0))
+        if charges:
+            out[str(s)] = charges
+    return out
+
+
 def _risk_free(factors: Optional[pd.DataFrame], cfg: TaurusConfig) -> float:
     """
     Annual risk-free rate, measured rather than assumed.
@@ -591,7 +731,8 @@ def _risk_free(factors: Optional[pd.DataFrame], cfg: TaurusConfig) -> float:
 # --------------------------------------------------------------------------- #
 
 def intrinsic_equity_value(row, sector_cfg: dict, rf: float, beta_asset: float,
-                           erp: float = EQUITY_RISK_PREMIUM) -> Tuple[float, str]:
+                           erp: float = EQUITY_RISK_PREMIUM,
+                           extra_premium: float = 0.0) -> Tuple[float, str]:
     """
     Intrinsic EQUITY value for one company, or (nan, reason it is ineligible).
 
@@ -602,6 +743,13 @@ def intrinsic_equity_value(row, sector_cfg: dict, rf: float, beta_asset: float,
     ROIC sectors value the FIRM off invested capital at the unlevered cost of
     capital, then subtract net debt. ROE sectors value equity directly off
     common equity at the levered cost of equity.
+
+    extra_premium is the sum of the sector's SMB/HML/RMW/CMA loadings times
+    their long-run premia. Without it the discount rate is a single-factor
+    CAPM: if returns are generated by five factors and risk is priced off one
+    of them, the omitted premia bias the cost of capital and that bias passes
+    into every intrinsic value, and so into every target price. It is an
+    omitted-variable bias in the literal sense, and this is where it lived.
 
     A known simplification: the capital base is held CONSTANT, where in reality
     it grows with retained earnings. That understates growing companies. It is
@@ -626,7 +774,7 @@ def intrinsic_equity_value(row, sector_cfg: dict, rf: float, beta_asset: float,
         r0 = roic(row)
         if not (base == base and base > 0):
             return np.nan, "invested capital not positive"
-        r = rf + beta_asset * erp                     # unlevered cost of capital
+        r = rf + beta_asset * erp + extra_premium     # unlevered cost of capital
     else:
         base = float(row.get("equity_common", row.get("total_equity", np.nan)))
         r0 = roe(row)
@@ -635,7 +783,7 @@ def intrinsic_equity_value(row, sector_cfg: dict, rf: float, beta_asset: float,
         de = debt / base if base > 0 else 0.0
         de = float(np.clip(de, 0.0, 10.0))
         beta_eq = beta_asset * (1.0 + (1.0 - tax) * de)   # Hamada, re-levered
-        r = rf + float(np.clip(beta_eq, 0.20, 3.00)) * erp
+        r = rf + float(np.clip(beta_eq, 0.20, 3.00)) * erp + extra_premium
 
     if not (r0 == r0):
         return np.nan, f"{metric.upper()} not computable"
@@ -643,8 +791,14 @@ def intrinsic_equity_value(row, sector_cfg: dict, rf: float, beta_asset: float,
         # Outside this band the denominator has collapsed; the number is an
         # artefact and projecting it would produce an arbitrary target price.
         return np.nan, f"{metric.upper()} of {r0:.0%} outside the plausible band"
+    # A discount rate outside this band produces a target price that is an
+    # artefact of the rate rather than a statement about the company: at 1%
+    # every business is worth a multiple of its capital, at 40% none is worth
+    # its book. Clipped rather than rejected so the name keeps a price, and
+    # the rate itself is reported so a clipped one is visible.
     if r <= 0:
         return np.nan, "non-positive cost of capital"
+    r = float(np.clip(r, 0.03, 0.30))
 
     q = phi / (1.0 + r)
     if not (0.0 < q < 1.0):
@@ -666,9 +820,15 @@ def valuation_screen(
     factors: Optional[pd.DataFrame] = None,
     cfg: TaurusConfig = DEFAULT_CONFIG,
     erp: float = EQUITY_RISK_PREMIUM,
+    region: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Intrinsic value, target price and divergence per company.
+
+    region ("US", "Europe", "Japan") switches the discount rate from a flat
+    equity risk premium and a single factor to the region's own long-run
+    market premium plus its sectors' SMB/HML/RMW/CMA exposures. Left None the
+    behaviour is unchanged, so nothing moves until a caller asks for it.
 
     divergence = (intrinsic equity value - market cap) / market cap, so it is
     signed: positive means the market is below our estimate (a long's target is
@@ -685,6 +845,33 @@ def valuation_screen(
         return pd.DataFrame(columns=cols)
 
     rf = _risk_free(factors, cfg)
+
+    # The flat 5% premium is replaced by the region's own, and the four
+    # omitted premia are added through the sector's loadings.
+    charges_sect: Dict[str, Dict[str, float]] = {}
+    primes: Dict[str, float] = {}
+    if region:
+        tableau = long_run_premia(cfg)
+        if not tableau.empty and region in tableau.index:
+            if "Mkt-RF" in tableau.columns:
+                erp = float(tableau.loc[region, "Mkt-RF"])
+            primes = {c: float(tableau.loc[region, c])
+                      for c in FF5_PRICED if c in tableau.columns}
+            charges_sect = sector_factor_loadings(returns, factors,
+                                                  fundamentals, cfg)
+            logger.info("Cost of capital: %s long-run market premium %.2f%%, "
+                        "FF5 loadings for %d sector(s).",
+                        region, erp * 100, len(charges_sect))
+        else:
+            logger.warning("No long-run premia for region %r — flat premium "
+                           "and a single factor stay in use.", region)
+
+    def _extra(secteur: str) -> float:
+        ch = charges_sect.get(secteur)
+        if not ch or not primes:
+            return 0.0
+        return float(sum(ch.get(c, 0.0) * primes.get(c, 0.0) for c in FF5_PRICED))
+
     betas = ({} if (returns is None or market_returns is None)
              else sector_asset_betas(returns, market_returns, fundamentals, cfg))
     if betas:
@@ -698,20 +885,24 @@ def valuation_screen(
         sect = str(row.get("sector", "Unknown") or "Unknown")
         scfg = secteurs.get(sect, {})
         ba = betas.get(sect, beta_defaut)
-        val, raison = intrinsic_equity_value(row, scfg, rf, ba, erp)
+        sup = _extra(sect)
+        val, raison = intrinsic_equity_value(row, scfg, rf, ba, erp,
+                                             extra_premium=sup)
         mc = float(row.get("market_cap", np.nan))
         metric = scfg.get("metric")
         mv = (roic(row) if metric == "roic" else roe(row)) if metric else np.nan
         if metric == "roic":
-            r = rf + ba * erp
+            r = rf + ba * erp + sup
         elif metric == "roe":
             base = float(row.get("equity_common", row.get("total_equity", np.nan)))
             tax = float(row.get("effective_tax_rate", 0.25) or 0.25)
             de = float(np.clip((row.get("total_debt", 0.0) or 0.0) / base, 0, 10)) \
                 if (base == base and base > 0) else 0.0
-            r = rf + float(np.clip(ba * (1 + (1 - tax) * de), 0.20, 3.00)) * erp
+            r = rf + float(np.clip(ba * (1 + (1 - tax) * de), 0.20, 3.00)) * erp + sup
         else:
             r = np.nan
+        if r == r:
+            r = float(np.clip(r, 0.03, 0.30))       # same band as the value
 
         if val == val and mc == mc and mc > 0:
             div = (val - mc) / mc
