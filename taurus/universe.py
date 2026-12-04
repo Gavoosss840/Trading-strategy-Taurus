@@ -1035,6 +1035,39 @@ class UniverseDef:
         from .data import apply_profiles
         df = apply_profiles(df, cfg)
 
+        # Bumping the cache key invalidates a version that worked. If the
+        # quota is spent when the new one is first asked for, this would hand
+        # back a frame of empty rows and the sheet would lose every valuation
+        # column — a cache key, not a market, deciding what the book knows.
+        # So a fetch that resolved materially less than the previous version
+        # is refused in favour of it, loudly. The older frame has no trend
+        # growth, which costs the target price and nothing else.
+        _utile = ("ebit", "total_equity", "market_cap")
+        _presents = [c for c in _utile if c in df.columns]
+        _taux = (float(df[_presents].notna().any(axis=1).mean())
+                 if _presents and len(df) else 0.0)
+        if _taux < 0.50:
+            for _ancienne in (f"fundamentals_{self.config.name}_v3",):
+                _vieux = _cache_load(_ancienne, cfg)
+                if _vieux is None or not len(_vieux):
+                    continue
+                _p = [c for c in _utile if c in _vieux.columns]
+                _t2 = (float(_vieux[_p].notna().any(axis=1).mean())
+                       if _p else 0.0)
+                if _t2 > _taux:
+                    logger.warning(
+                        "[%s] This fetch resolved %.0f%% of names against "
+                        "%.0f%% in the previous cache — the quota is spent. "
+                        "Falling back to it and NOT caching this one. Target "
+                        "prices will have no trend growth until a run "
+                        "succeeds; orders are unaffected.",
+                        self.config.name, _taux * 100, _t2 * 100)
+                    return _vieux
+            logger.warning(
+                "[%s] Only %.0f%% of names resolved and no usable earlier "
+                "cache. The sheet will build, without valuation columns.",
+                self.config.name, _taux * 100)
+
         _cache_save(_key, df, cfg)
         return df
 
