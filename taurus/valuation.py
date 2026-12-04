@@ -858,38 +858,47 @@ def sector_reinvestment(fundamentals: pd.DataFrame) -> Dict[str, float]:
     return out
 
 
-def dcf_equity_value(row, wacc: float, reinvestment: float, rf: float,
+def dcf_equity_value(row, wacc: float, growth: float, rf: float,
                      horizon: int = 10) -> Tuple[float, float, str]:
     """
     Equity value from a discounted free cash flow to the firm.
 
     Returns (equity value, terminal share of firm value, reason if nan).
 
-        NOPAT  = EBIT x (1 - tax)
-        FCFF   = NOPAT x (1 - reinvestment)
-        g      = ROIC x reinvestment          -- growth it can actually fund
-        terminal: Gordon on year h+1, with the reinvestment that perpetual
-                  growth requires at a return equal to the cost of capital,
-                  i.e. no excess return survives into perpetuity.
+        NOPAT_t = NOPAT x prod(1 + g_s)
+        reinv_t = g_t / ROIC          -- growth has to be paid for
+        FCFF_t  = NOPAT_t x (1 - reinv_t)
+        g fades linearly from `growth` to perpetual growth across the horizon
+        terminal: Gordon, reinvestment g_inf / min(ROIC, WACC), so no excess
+                  return survives into perpetuity and no shortfall is
+                  forgiven either
 
-    Why this and not the residual-income closed form already here: that form
-    holds the capital base CONSTANT, so it credits no growth at all. Measured
-    on the S&P 500 it returns roughly book value — median intrinsic value
-    0.33x market cap against a median price-to-book of 3.54x. As a ranking it
-    is sound and that is what it was built for. As an absolute price it says
-    the median large-cap American company should fall by two thirds, which no
-    target price can be built on.
+    Growth is MEASURED and reinvestment is DERIVED from it, not the other way
+    round. Taking reinvestment from the cash flow statement and deriving
+    growth from it returned 0.5% for the S&P 500 and 0.0% for Technology,
+    Healthcare and Real Estate — panel FCF has depreciation already added
+    back, and R&D-heavy sectors expense their investment instead of
+    capitalising it, so both understate reinvestment and an understated
+    reinvestment understates growth. Reversing the identity also keeps it
+    honest the other way: a company cannot grow without paying for it, and
+    g / ROIC is what the growth costs.
 
-    The terminal share is returned because it is usually most of the answer.
-    A price whose value is 85% terminal is a statement about perpetual growth
-    with some arithmetic attached, and whoever reads the price should see
-    that number next to it.
+    g fades rather than holding flat for ten years and then dropping to the
+    risk-free rate in one step, which puts an implausible discontinuity right
+    where most of the value sits.
+
+    Two guards bias the answer upward and the reader should know which way:
+    growth is floored at zero, so a declining business is valued as a flat
+    one rather than projected to nothing; and perpetual growth is capped at
+    the risk-free rate, which stands in for nominal growth of the economy.
     """
     ebit = float(row.get("ebit", np.nan))
     if not (ebit == ebit):
         return np.nan, np.nan, "no EBIT"
     if ebit <= 0:
         return np.nan, np.nan, "EBIT not positive"
+    if not (growth == growth):
+        return np.nan, np.nan, "no growth estimate"
 
     tax = float(row.get("effective_tax_rate", row.get("tax_rate", 0.25)) or 0.25)
     tax = float(np.clip(tax, 0.0, 0.60))
@@ -897,38 +906,60 @@ def dcf_equity_value(row, wacc: float, reinvestment: float, rf: float,
     if nopat <= 0:
         return np.nan, np.nan, "NOPAT not positive"
 
-    reinv = float(np.clip(reinvestment, 0.0, 0.90))
+    # The return on NEW capital, which sets both what growth costs and what
+    # growth is possible.
     r0 = roic(row)
-    if not (r0 == r0):
-        r0 = wacc                            # no ROIC: assume no excess return
-    r0 = float(np.clip(r0, 0.0, 0.60))
-    g = float(np.clip(r0 * reinv, 0.0, 0.25))
+    if not (r0 == r0) or r0 <= 0:
+        r0 = wacc
+    r0 = float(np.clip(r0, 0.02, 0.60))
 
-    # Perpetual growth cannot exceed the economy. The risk-free rate stands
-    # in for nominal growth, which is the usual discipline and stops the
-    # terminal value running away.
-    g_inf = float(np.clip(min(g, rf), 0.0, max(rf, 0.0)))
+    # Growth cannot exceed the return earned on the capital that funds it:
+    # reinvestment is g / ROIC, so g > ROIC asks for more than the whole
+    # profit. Capping reinvestment at 0.90 instead let an infeasible pair
+    # through and manufactured free growth — at ROIC equal to the cost of
+    # capital, where growth must be exactly value-neutral, 10% growth raised
+    # the value by 9.6%. That identity is the cleanest internal check a DCF
+    # has, and it was failing.
+    g0 = float(np.clip(growth, 0.0, min(0.15, r0)))
+    g_inf = float(np.clip(min(g0, rf), 0.0, max(rf, 0.0)))
     if wacc <= g_inf + 0.005:
         return np.nan, np.nan, "cost of capital not above perpetual growth"
 
-    fcff0 = nopat * (1.0 - reinv)
-    if fcff0 <= 0:
-        return np.nan, np.nan, "no free cash flow after reinvestment"
+    def _g(t: int) -> float:
+        """Growth realised in year t, fading from g0 to perpetual growth."""
+        if t > horizon:
+            return g_inf
+        part = (t - 1) / max(horizon - 1, 1)
+        return g0 + (g_inf - g0) * part
 
-    vp_explicite = 0.0
+    # The capital invested in year t is what buys year t+1's growth, so the
+    # reinvestment charged against NOPAT_t is g_{t+1} / ROIC and not
+    # g_t / ROIC. Charging the same year's growth to the same year's cash
+    # flow double-counts: the firm enjoyed the growth and paid for it at
+    # once, and at ROIC equal to the cost of capital — where growth must be
+    # exactly value-neutral — that added 5.2% of value out of nothing.
+    vp, courant = 0.0, nopat
     for t in range(1, horizon + 1):
-        vp_explicite += fcff0 * ((1.0 + g) ** t) / ((1.0 + wacc) ** t)
+        courant *= (1.0 + _g(t))
+        reinv = float(np.clip(_g(t + 1) / r0, 0.0, 1.0))
+        vp += courant * (1.0 - reinv) / ((1.0 + wacc) ** t)
 
-    # Terminal: at a return on new capital equal to the cost of capital, the
-    # reinvestment perpetual growth needs is g_inf / wacc.
-    nopat_h1 = nopat * ((1.0 + g) ** (horizon + 1))
-    fcff_h1 = nopat_h1 * (1.0 - g_inf / wacc)
-    vt = fcff_h1 / (wacc - g_inf)
-    vp_terminale = vt / ((1.0 + wacc) ** horizon)
+    # Terminal return on new capital: the cost of capital for a company that
+    # earns at least that much, which is the usual "no excess return
+    # survives" convention — and the company's OWN return when it earns
+    # less. Using the cost of capital for everyone assumes a value destroyer
+    # eventually stops destroying, which is generous enough to flip the sign:
+    # with a cost of capital of 30% against a return of 20%, growing from 0%
+    # to 10% RAISED the value, when paying 1 to earn 0.20 against a 30%
+    # hurdle is worth 0.67.
+    roic_term = min(r0, wacc)
+    nopat_h1 = courant * (1.0 + g_inf)
+    fcff_h1 = nopat_h1 * (1.0 - g_inf / roic_term)
+    vp_terminale = (fcff_h1 / (wacc - g_inf)) / ((1.0 + wacc) ** horizon)
     if vp_terminale < 0:
         return np.nan, np.nan, "negative terminal value"
 
-    vf = vp_explicite + vp_terminale
+    vf = vp + vp_terminale
     if not (vf == vf) or vf <= 0:
         return np.nan, np.nan, "firm value not positive"
 
@@ -937,8 +968,86 @@ def dcf_equity_value(row, wacc: float, reinvestment: float, rf: float,
     capitaux = vf - (dette - cash)
     if not (capitaux == capitaux):
         return np.nan, np.nan, "equity value not computable"
-    part_t = vp_terminale / vf
-    return float(capitaux), float(part_t), ""
+    return float(capitaux), float(vp_terminale / vf), ""
+
+
+def company_growth(row, min_years: int = 3) -> float:
+    """
+    One growth estimate per company: the median of the trend measures that
+    rest on enough years.
+
+    The median of the three rather than a choice between them, because they
+    fail in different directions and not together: revenue is the cleanest
+    but says nothing about margin, EBIT carries the margin and is the
+    noisiest, equity compounds what is retained but is cut into by buybacks.
+    A company whose EBIT trend is an artefact usually still has two sane
+    series, and the median ignores the odd one.
+
+    min_years is why _trend reports its year count: a rate fitted to two
+    points is a line through two points.
+    """
+    vals = []
+    for nom in ("g_revenue", "g_ebit", "g_equity"):
+        v = row.get(nom, np.nan)
+        n = row.get(f"{nom}_n", 0)
+        try:
+            v, n = float(v), float(n if n == n else 0)
+        except (TypeError, ValueError):
+            continue
+        if v == v and n >= min_years:
+            vals.append(v)
+    if not vals:
+        return np.nan
+    return float(np.median(vals))
+
+
+def sector_growth(fundamentals: pd.DataFrame) -> Dict[str, float]:
+    """
+    Growth per sector, shrunk toward the global median by its own dispersion.
+
+    Per-company trend growth is used where it exists, but the sector figure
+    is what the valuation leans on, for the reason the betas and the factor
+    premia are also pooled: three or four annual observations on one company
+    do not pin a decade of growth. Real Estate read +48.5% on earnings and
+    -4.1% on equity over the same year, which is what an unpooled, unshrunk
+    estimate looks like.
+
+    Shrinkage is the same variance-weighted rule as the factor premia:
+    w = tau^2 / (tau^2 + se^2), with tau^2 the dispersion between sectors and
+    se the standard error of the sector's own mean.
+    """
+    if fundamentals is None or fundamentals.empty:
+        return {}
+    if "sector" not in fundamentals.columns:
+        return {}
+
+    par_titre = fundamentals.apply(company_growth, axis=1)
+    par_titre = par_titre.replace([np.inf, -np.inf], np.nan).dropna()
+    if len(par_titre) < 10:
+        return {}
+    par_titre = par_titre.clip(-0.50, 0.50)
+    global_med = float(par_titre.median())
+
+    sect = fundamentals.loc[par_titre.index, "sector"].fillna("Unknown")
+    brut, erreurs = {}, {}
+    for s, idx in sect.groupby(sect).groups.items():
+        v = par_titre.reindex(idx).dropna()
+        if len(v) < 3:
+            continue
+        brut[str(s)] = float(v.median())
+        erreurs[str(s)] = float(v.std(ddof=1) / np.sqrt(len(v))) if len(v) > 1 else np.inf
+
+    if not brut:
+        return {"__global__": global_med}
+    tau2 = float(np.var(list(brut.values()), ddof=1)) if len(brut) > 1 else 0.0
+    out = {}
+    for s, g in brut.items():
+        se2 = erreurs[s] ** 2
+        w = tau2 / (tau2 + se2) if np.isfinite(se2) and (tau2 + se2) > 0 else 0.0
+        out[s] = float(np.clip(w * g + (1.0 - w) * global_med, 0.0, 0.15))
+    out["__global__"] = float(np.clip(global_med, 0.0, 0.15))
+    return out
+
 
 
 def wacc_from_cost_of_equity(row, cost_of_equity: float, rf: float) -> float:
