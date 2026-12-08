@@ -968,6 +968,16 @@ def dcf_equity_value(row, wacc: float, growth: float, rf: float,
     capitaux = vf - (dette - cash)
     if not (capitaux == capitaux):
         return np.nan, np.nan, "equity value not computable"
+    if capitaux <= 0:
+        # Net debt exceeds the whole discounted firm value. Arithmetically
+        # fine, meaningless as a price: it would print a negative target.
+        # It is a signature, not noise — on the S&P 500 it falls almost
+        # entirely on Real Estate, whose median came out at -0.11x, because
+        # a free-cash-flow DCF is the wrong instrument for a heavily
+        # geared, asset-backed business. Those are valued on net asset
+        # value or funds from operations, not on FCFF. Suppressed with the
+        # reason stated rather than handed over as a price.
+        return np.nan, np.nan, "net debt exceeds discounted firm value"
     return float(capitaux), float(vp_terminale / vf), ""
 
 
