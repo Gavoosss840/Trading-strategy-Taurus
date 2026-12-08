@@ -179,6 +179,7 @@ def build_config(args: argparse.Namespace):
 def run_snapshot(args, cfg) -> None:
     from taurus.strategy import TaurusStrategy
     from taurus.reporting import print_analytics, top_positions_table
+    from taurus.universe import REGISTRY
 
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -190,7 +191,34 @@ def run_snapshot(args, cfg) -> None:
     warm_months = cfg_warm_months(cfg)
     start_date = (pd.Timestamp(args.end) - pd.DateOffset(months=warm_months + 5)).strftime("%Y-%m-%d")
 
-    strategy.load_data(start=start_date, end=args.end, tickers=args.tickers)
+    # Snapshot was the last mode that let `load_data` fall through to its
+    # default `data.get_fundamentals`, which routes US tickers through SEC
+    # EDGAR.  Every other mode passes the universe's own loader, and that
+    # difference is not cosmetic: the EDGAR record hard-codes tax_rate to 0.21
+    # for all 495 S&P 500 names (against a measured 17%-41% spread), caps the
+    # market_cap backfill at 50 tickers, carries NONE of the fields the
+    # valuation leg needs — common equity, income to common shareholders,
+    # share count — and reads flows with `_latest_value`, which takes the most
+    # recent XBRL fact whatever period it covers.  A quarterly filing is more
+    # recent than the last annual one, so the figure is often a single quarter:
+    # Coca-Cola's revenue reads 12.5bn$ against 47.9bn$ for the financial year.
+    #
+    # Rather than fix a reader nothing else uses, snapshot now takes the same
+    # path as every other mode.  One path, one definition — and the EDGAR
+    # module is then reachable from no production route at all.
+    # Le drapeau est `--universes` (pluriel) et commun à tous les modes ;
+    # snapshot ne porte que sur un univers, donc le premier nommé, à défaut
+    # celui de la configuration.
+    chosen = (getattr(args, "universes", None) or [None])[0] or cfg.index
+    udef = REGISTRY.get(chosen)
+    tickers = args.tickers if args.tickers else udef.get_tickers(cfg)
+    logger.info("Snapshot on universe %s (%d tickers).", chosen, len(tickers))
+    strategy.load_data(
+        start=start_date, end=args.end, tickers=tickers,
+        factors_df=udef.get_ff5_factors(start_date, args.end, cfg),
+        fundamentals_fn=udef.get_fundamentals,
+        prices_fn=udef.get_prices,
+    )
     snap = strategy.run(as_of=args.end)
 
     logger.info("Snapshot date: %s", snap.date.date())
