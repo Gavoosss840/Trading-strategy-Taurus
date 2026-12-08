@@ -985,6 +985,15 @@ def company_growth(row, min_years: int = 3) -> float:
 
     min_years is why _trend reports its year count: a rate fitted to two
     points is a line through two points.
+
+    Returns (growth, source). The source is carried because the two are not
+    worth the same: "trend" rests on three or more annual observations,
+    "1y" on a single year-on-year change, which is what the panel holds
+    until a fetch populates the trend columns. A single year off a cyclical
+    base is weak — Real Estate read +48.5% on earnings against -4.1% on
+    equity over the same year — and the sector pooling, the shrinkage and
+    the 15% cap downstream exist largely to absorb that. It is reported next
+    to the price rather than hidden behind it.
     """
     vals = []
     for nom in ("g_revenue", "g_ebit", "g_equity"):
@@ -996,9 +1005,24 @@ def company_growth(row, min_years: int = 3) -> float:
             continue
         if v == v and n >= min_years:
             vals.append(v)
-    if not vals:
-        return np.nan
-    return float(np.median(vals))
+    if vals:
+        return float(np.median(vals)), "trend"
+
+    # Fallback: the year-on-year change the panel has carried all along.
+    # Without it the DCF prices nothing until a fetch succeeds, and a column
+    # that is blank everywhere is not a valuation.
+    repli = []
+    for maintenant, avant_ in (("net_income_common", "net_income_prev"),
+                               ("equity_common", "equity_common_prev")):
+        try:
+            a, b = float(row.get(maintenant, np.nan)), float(row.get(avant_, np.nan))
+        except (TypeError, ValueError):
+            continue
+        if a == a and b == b and b > 0 and a > 0:
+            repli.append(a / b - 1.0)
+    if repli:
+        return float(np.median(repli)), "1y"
+    return np.nan, ""
 
 
 def sector_growth(fundamentals: pd.DataFrame) -> Dict[str, float]:
@@ -1021,7 +1045,8 @@ def sector_growth(fundamentals: pd.DataFrame) -> Dict[str, float]:
     if "sector" not in fundamentals.columns:
         return {}
 
-    par_titre = fundamentals.apply(company_growth, axis=1)
+    paires = fundamentals.apply(company_growth, axis=1)
+    par_titre = pd.Series([p[0] for p in paires], index=fundamentals.index)
     par_titre = par_titre.replace([np.inf, -np.inf], np.nan).dropna()
     if len(par_titre) < 10:
         return {}
@@ -1105,7 +1130,15 @@ def valuation_screen(
     filled-in plausible number.
     """
     cols = ["metric", "intrinsic_equity", "divergence_pct", "target_factor",
-            "cost_of_capital", "metric_value", "phi", "eligible", "reason"]
+            "cost_of_capital", "metric_value", "phi", "eligible", "reason",
+            # Second, independent valuation. Added ALONGSIDE: no figure above
+            # changes, because the residual-income leg is what the selection
+            # and the existing sheet were measured on. Where the two disagree
+            # sharply the target price is not reliable for that name, and the
+            # spread says so rather than one of them being quietly preferred.
+            "dcf_equity", "dcf_target_factor", "dcf_divergence_pct",
+            "dcf_terminal_share", "dcf_wacc", "dcf_growth", "dcf_growth_src",
+            "dcf_reason", "model_spread_pct"]
     if fundamentals is None or fundamentals.empty or not calibration:
         return pd.DataFrame(columns=cols)
 
@@ -1130,6 +1163,17 @@ def valuation_screen(
         else:
             logger.warning("No long-run premia for region %r — flat premium "
                            "and a single factor stay in use.", region)
+
+    # The DCF runs on the FF5 cost of equity whatever the residual-income
+    # leg uses: correcting the discount rate was the point of building it,
+    # and here it changes only the new columns. Falling back to the flat
+    # premium when the long-run table is unavailable.
+    _prem_dcf = long_run_premia(cfg) if region else pd.DataFrame()
+    erp_dcf = erp
+    if region and not _prem_dcf.empty and region in _prem_dcf.index \
+            and "Mkt-RF" in _prem_dcf.columns:
+        erp_dcf = float(_prem_dcf.loc[region, "Mkt-RF"])
+    croissances = sector_growth(fundamentals)
 
     def _extra(secteur: str) -> float:
         ch = charges_sect.get(secteur)
@@ -1169,9 +1213,44 @@ def valuation_screen(
         if r == r:
             r = float(np.clip(r, 0.03, 0.30))       # same band as the value
 
+        # ── DCF, en parallele ────────────────────────────────────────────
+        g_titre, g_src = company_growth(row)
+        g_sect = croissances.get(sect, croissances.get("__global__", np.nan))
+        # The sector figure leads: three or four annual points on one company
+        # do not pin a decade. The company's own is used only to say which
+        # side of its sector it sits, bounded to half a turn either way.
+        if g_sect == g_sect and g_titre == g_titre:
+            g_dcf = float(np.clip(g_titre, g_sect * 0.5, g_sect * 1.5))
+        elif g_sect == g_sect:
+            g_dcf, g_src = g_sect, (g_src or "sector")
+        else:
+            g_dcf = np.nan
+        ke = rf + float(np.clip(ba, 0.20, 3.00)) * erp_dcf + sup
+        # Floored at the risk-free rate plus two points, not at the 3% the
+        # residual-income leg tolerates. No equity is less risky than
+        # government debt, and a DCF is far more sensitive to the rate than a
+        # closed form is: a sector beta clipped to its 0.20 floor produced a
+        # 4.4% cost of capital, a target of 2.41x price and a terminal share
+        # of 82% — a number about the discount rate, not the company.
+        ke = float(np.clip(ke, rf + 0.02, 0.30))
+        w_dcf = wacc_from_cost_of_equity(row, ke, rf)
+        v_dcf, part_t, raison_dcf = (
+            dcf_equity_value(row, w_dcf, g_dcf, rf)
+            if g_dcf == g_dcf else (np.nan, np.nan, "no growth estimate"))
+        f_dcf = (v_dcf / mc) if (v_dcf == v_dcf and mc == mc and mc > 0) else np.nan
+        d_dcf = (f_dcf - 1.0) * 100.0 if f_dcf == f_dcf else np.nan
+        ecart = ((v_dcf - val) / abs(val) * 100.0
+                 if (v_dcf == v_dcf and val == val and val != 0) else np.nan)
+        bloc_dcf = {"dcf_equity": v_dcf, "dcf_target_factor": f_dcf,
+                    "dcf_divergence_pct": d_dcf, "dcf_terminal_share": part_t,
+                    "dcf_wacc": w_dcf, "dcf_growth": g_dcf,
+                    "dcf_growth_src": g_src, "dcf_reason": raison_dcf,
+                    "model_spread_pct": ecart}
+
         if val == val and mc == mc and mc > 0:
             div = (val - mc) / mc
-            lignes.append({"metric": metric, "intrinsic_equity": val,
+            lignes.append({**bloc_dcf,
+                           "metric": metric, "intrinsic_equity": val,
                            "divergence_pct": div * 100.0,
                            "target_factor": val / mc, "cost_of_capital": r,
                            "metric_value": mv, "phi": scfg.get("phi"),
@@ -1179,13 +1258,27 @@ def valuation_screen(
         else:
             if val == val and not (mc == mc and mc > 0):
                 raison = raison or "no market cap to compare against"
-            lignes.append({"metric": metric, "intrinsic_equity": np.nan,
+            lignes.append({**bloc_dcf,
+                           "metric": metric, "intrinsic_equity": np.nan,
                            "divergence_pct": np.nan, "target_factor": np.nan,
                            "cost_of_capital": r, "metric_value": mv,
                            "phi": scfg.get("phi"), "eligible": False,
                            "reason": raison or "not valued"})
 
     out = pd.DataFrame(lignes, index=fundamentals.index)[cols]
+    n_dcf = int(out["dcf_target_factor"].notna().sum())
+    if n_dcf:
+        srcs = out.loc[out["dcf_target_factor"].notna(), "dcf_growth_src"]
+        logger.info("DCF: %d/%d companies priced (growth from %s), median "
+                    "target %.2fx price, median terminal share %.0f%%.",
+                    n_dcf, len(out),
+                    ", ".join(f"{k}={v}" for k, v in srcs.value_counts().items()),
+                    float(out["dcf_target_factor"].median()),
+                    float(out["dcf_terminal_share"].median() * 100))
+    else:
+        motifs = out["dcf_reason"].value_counts()
+        logger.warning("DCF priced nothing. Reasons: %s",
+                       "; ".join(f"{k}: {v}" for k, v in motifs.head(4).items()))
     n_ok = int(out["eligible"].sum())
     logger.info("Valuation: %d/%d companies valued (rf %.2f%%, ERP %.1f%%).",
                 n_ok, len(out), rf * 100, erp * 100)
