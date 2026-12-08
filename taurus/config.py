@@ -154,6 +154,14 @@ class TaurusConfig:
     # effect". Results obtained with it are an upper bound, not an estimate.
     # Must stay False for anything that trades.
     valuation_allow_future_calibration: bool = False
+    # Which valuation drives the filter. "divergence_pct" is the residual
+    # income leg, measured at -0.586 of Sharpe as a third filter and left
+    # off. "dcf_divergence_pct" is the discounted cash flow, which is not
+    # anchored on book equity and ranks names quite differently — Spearman
+    # +0.47 against the other, 35% of names moving more than a quartile.
+    # Whether that different ranking is a BETTER one is what a measurement
+    # has to say, and this switch is what lets one be run.
+    valuation_signal_column: str = "divergence_pct"
     valuation_long_quantile: float = 0.50   # longs: divergence above this rank
     valuation_short_quantile: float = 0.50  # shorts: divergence below this rank
 

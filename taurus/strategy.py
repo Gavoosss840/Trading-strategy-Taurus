@@ -320,7 +320,18 @@ class TaurusStrategy:
         if getattr(cfg, "use_valuation_in_signal", False):
             val_df = self._valuation_df(as_of, cfg)
             if val_df is not None and not val_df.empty:
-                div = val_df.loc[val_df["eligible"], "divergence_pct"].dropna()
+                _col = getattr(cfg, "valuation_signal_column", "divergence_pct")
+                if _col not in val_df.columns:
+                    logger.warning("[%s] Valuation filter: no column %r — "
+                                   "filter skipped.", as_of.date(), _col)
+                    _col = None
+                # The DCF prices names the residual-income leg refuses and
+                # vice versa, so its rows are selected on its OWN validity
+                # rather than on the other model's eligible flag.
+                div = (pd.Series(dtype=float) if _col is None else
+                       (val_df.loc[val_df["eligible"], _col].dropna()
+                        if _col == "divergence_pct"
+                        else val_df[_col].dropna()))
                 if len(div) >= 10:
                     ql = div.quantile(getattr(cfg, "valuation_long_quantile", 0.50))
                     qs = div.quantile(getattr(cfg, "valuation_short_quantile", 0.50))
