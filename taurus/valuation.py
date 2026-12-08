@@ -859,7 +859,8 @@ def sector_reinvestment(fundamentals: pd.DataFrame) -> Dict[str, float]:
 
 
 def dcf_equity_value(row, wacc: float, growth: float, rf: float,
-                     horizon: int = 10) -> Tuple[float, float, str]:
+                     horizon: int = 10,
+                     cap_growth: bool = True) -> Tuple[float, float, str]:
     """
     Equity value from a discounted free cash flow to the firm.
 
@@ -920,7 +921,13 @@ def dcf_equity_value(row, wacc: float, growth: float, rf: float,
     # capital, where growth must be exactly value-neutral, 10% growth raised
     # the value by 9.6%. That identity is the cleanest internal check a DCF
     # has, and it was failing.
-    g0 = float(np.clip(growth, 0.0, min(0.15, r0)))
+    # The caps keep a VALUATION sane. They are wrong for an INVERSION, which
+    # asks what growth would justify the observed price: capping at 15% makes
+    # any answer above 15% unreachable and the search saturates at its bound,
+    # which is what a first attempt did on most of the S&P 500. cap_growth is
+    # the switch; nothing but the inversion sets it False.
+    g0 = (float(np.clip(growth, 0.0, min(0.15, r0))) if cap_growth
+          else float(max(growth, 0.0)))
     g_inf = float(np.clip(min(g0, rf), 0.0, max(rf, 0.0)))
     if wacc <= g_inf + 0.005:
         return np.nan, np.nan, "cost of capital not above perpetual growth"
@@ -941,7 +948,7 @@ def dcf_equity_value(row, wacc: float, growth: float, rf: float,
     vp, courant = 0.0, nopat
     for t in range(1, horizon + 1):
         courant *= (1.0 + _g(t))
-        reinv = float(np.clip(_g(t + 1) / r0, 0.0, 1.0))
+        reinv = float(np.clip(_g(t + 1) / r0, 0.0, 1.0 if cap_growth else 3.0))
         vp += courant * (1.0 - reinv) / ((1.0 + wacc) ** t)
 
     # Terminal return on new capital: the cost of capital for a company that
