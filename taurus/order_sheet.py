@@ -462,6 +462,18 @@ def build_rows(
     plan_titres = _repartir_restant(legs, px, ucfg, cfg, nav_base, half,
                                     base_currency, universe, secteurs)
 
+    # Mediane du facteur cible DCF sur TOUT l'univers, pas sur les deux
+    # jambes retenues : le verdict de coherence est un rang relatif, et le
+    # rang n'a de sens que contre la population entiere. Calculee une fois.
+    mediane_dcf = float("nan")
+    if len(val) and "dcf_target_factor" in getattr(val, "columns", []):
+        _s = val["dcf_target_factor"].replace([np.inf, -np.inf], np.nan).dropna()
+        if len(_s) >= 10:
+            mediane_dcf = float(_s.median())
+            logger.info("[%s] DCF: %d companies priced, median target %.2fx "
+                        "price — the coherence column ranks against that, not "
+                        "against 1.0x.", universe, len(_s), mediane_dcf)
+
     rows: List[dict] = []
     for side, weights in legs:
         for ticker, w in weights.items():
@@ -516,6 +528,47 @@ def build_rows(
                         f"reach the market multiple; not usable as a take-profit"
                     )
                     cible = np.nan
+            # ── Second avis : le flux de tresorerie actualise ──────────────
+            # Le modele a revenu residuel est ancre sur les fonds propres
+            # comptables et ne peut pas atteindre les multiples que le marche
+            # paie — c'est ce que le bloc ci-dessus supprime ligne par ligne.
+            # Le DCF n'a pas cet ancrage. Il est affiche A COTE, jamais a la
+            # place : la selection n'en depend pas, et quand les deux
+            # divergent fortement, c'est que le prix n'est fiable sur aucun
+            # des deux.
+            def _vr(nom):
+                if vr is None:
+                    return np.nan
+                v = vr.get(nom, np.nan)
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    return np.nan
+
+            f_dcf     = _vr("dcf_target_factor")
+            prix_dcf  = round(price * f_dcf, 4) if f_dcf == f_dcf else None
+            pot_dcf   = round((f_dcf - 1.0) * 100, 1) if f_dcf == f_dcf else None
+            part_term = _vr("dcf_terminal_share")
+            wacc_dcf  = _vr("dcf_wacc")
+            g_dcf     = _vr("dcf_growth")
+            src_dcf   = (str(vr.get("dcf_growth_src", "")) if vr is not None else "")
+            ecart_mod = _vr("model_spread_pct")
+            motif_dcf = (str(vr.get("dcf_reason", "")) if vr is not None else "")
+
+            # Le DCF confirme-t-il la position ? Diagnostic, pas filtre :
+            # rien ne s'exclut sur cette colonne. Le verdict est RELATIF a
+            # l'univers, pas au seuil de 1,0x — si le modele sort tout le
+            # monde a 0,5x, un titre a 0,9x est bon marche en relatif, et un
+            # seuil absolu contredirait chaque long.
+            if f_dcf != f_dcf or not (mediane_dcf == mediane_dcf):
+                coherence = ""
+            else:
+                cher = f_dcf < mediane_dcf
+                if side == "LONG":
+                    coherence = "CONTRADIT (cher)" if cher else "confirme"
+                else:
+                    coherence = "confirme" if cher else "CONTRADIT (bon marche)"
+
             stop_order = rcfg.stop_loss_pct
             stop_mon   = _vol_stop_pct(returns, ticker, rcfg)
 
@@ -556,13 +609,12 @@ def build_rows(
                 "Titres":            shares,
                 f"Notionnel {base_currency}": round(shares * price_base, 2),
                 "Poids jambe %":     round(float(w) * 100, 3),
-                "Stop ordre":        round(price * (1 - sens * stop_order), 4),
-                "Stop ordre %":      round(stop_order * 100, 1),
-                "Stop moniteur":     round(price * (1 - sens * stop_mon), 4),
-                "Stop moniteur %":   round(stop_mon * 100, 1),
+                # Les colonnes Stop ordre / Stop moniteur / Take profit ont
+                # ete retirees en decembre 2026 : le book ne porte plus aucun
+                # ordre de sortie, et une colonne qui annonce un niveau que
+                # personne ne depose invite a le deposer a la main.
                 "Prix cible":        round(price * cible, 4) if cible == cible else None,
                 "Potentiel %":       round((cible - 1.0) * 100, 1) if cible == cible else None,
-                "Take profit":       round(price * cible, 4) if cible == cible else None,
                 "Valorisation":      (round(float(vr["intrinsic_equity"]), 0)
                                       if (cible == cible and vr is not None) else None),
                 "Metrique":          (str(vr["metric"]).upper()
@@ -572,6 +624,15 @@ def build_rows(
                                           and vr.get("cost_of_capital") == vr.get("cost_of_capital"))
                                       else None),
                 "Sans prix cible":   motif_val,
+                "Juste prix DCF":    prix_dcf,
+                "Potentiel DCF %":   pot_dcf,
+                "Coherence DCF":     coherence,
+                "Croissance DCF %":  round(g_dcf * 100, 1) if g_dcf == g_dcf else None,
+                "Source croissance": src_dcf,
+                "Part terminale %":  round(part_term * 100, 0) if part_term == part_term else None,
+                "WACC DCF %":        round(wacc_dcf * 100, 2) if wacc_dcf == wacc_dcf else None,
+                "Ecart modeles %":   round(ecart_mod, 0) if ecart_mod == ecart_mod else None,
+                "Sans prix DCF":     motif_dcf,
                 # Ce qu'il faut REELLEMENT passer comme ordre, pas seulement la
                 # cible.  Sans ca il faut recalculer a la main l'ecart avec
                 # l'existant, ligne par ligne, et c'est la que les erreurs
