@@ -545,9 +545,23 @@ def build_rows(
                 except (TypeError, ValueError):
                     return np.nan
 
+            # Une fourchette, pas un point. Un point se lit comme une
+            # mesure, et c'en est pas une : un point de taux deplace la
+            # valeur de 15 a 20 %, et un point est l'erreur d'estimation
+            # ORDINAIRE — la prime de risque americaine porte un ecart-type
+            # de 1,94 point sur 63 ans de donnees. Le facteur central reste
+            # calcule, mais il ne sert qu'au classement de la colonne
+            # Coherence, qui lui resiste : mesure, 4 a 7 % des verdicts
+            # seulement basculent quand le taux bouge d'un point.
             f_dcf     = _vr("dcf_target_factor")
-            prix_dcf  = round(price * f_dcf, 4) if f_dcf == f_dcf else None
-            pot_dcf   = round((f_dcf - 1.0) * 100, 1) if f_dcf == f_dcf else None
+            f_lo      = _vr("dcf_low_factor")
+            f_hi      = _vr("dcf_high_factor")
+            prix_bas  = round(price * f_lo, 4) if f_lo == f_lo else None
+            prix_haut = round(price * f_hi, 4) if f_hi == f_hi else None
+            pot_bas   = round((f_lo - 1.0) * 100, 1) if f_lo == f_lo else None
+            pot_haut  = round((f_hi - 1.0) * 100, 1) if f_hi == f_hi else None
+            g_impl    = _vr("dcf_implied_growth")
+            gap_g     = _vr("dcf_growth_gap_pts")
             part_term = _vr("dcf_terminal_share")
             wacc_dcf  = _vr("dcf_wacc")
             g_dcf     = _vr("dcf_growth")
@@ -624,9 +638,20 @@ def build_rows(
                                           and vr.get("cost_of_capital") == vr.get("cost_of_capital"))
                                       else None),
                 "Sans prix cible":   motif_val,
-                "Juste prix DCF":    prix_dcf,
-                "Potentiel DCF %":   pot_dcf,
+                "Juste prix bas":    prix_bas,
+                "Juste prix haut":   prix_haut,
+                "Potentiel bas %":   pot_bas,
+                "Potentiel haut %":  pot_haut,
                 "Coherence DCF":     coherence,
+                # Ce que le PRIX ACTUEL suppose, contre ce que la societe a
+                # delivre. Imprecis — un point de taux deplace la croissance
+                # implicite d'environ 6 points — mais exprime dans une unite
+                # sur laquelle on peut raisonner, ce que « 0,58 fois le
+                # prix » n'offre pas.
+                "Croissance implicite %": (round(g_impl * 100, 1)
+                                           if g_impl == g_impl else None),
+                "Ecart croissance pts":   (round(gap_g, 1)
+                                           if gap_g == gap_g else None),
                 "Croissance DCF %":  round(g_dcf * 100, 1) if g_dcf == g_dcf else None,
                 "Source croissance": src_dcf,
                 "Part terminale %":  round(part_term * 100, 0) if part_term == part_term else None,

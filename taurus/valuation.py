@@ -988,6 +988,84 @@ def dcf_equity_value(row, wacc: float, growth: float, rf: float,
     return float(capitaux), float(vp_terminale / vf), ""
 
 
+def dcf_range(row, wacc: float, growth: float, rf: float,
+              d_wacc: float = 0.01, d_growth: float = 0.02):
+    """
+    The span of target values across the plausible box of the two inputs.
+
+    Returns (low, high) equity values, or (nan, nan).
+
+    A single number invites being read as a measurement. It is not one: one
+    point of discount rate moves the value 15-20%, and one point is the
+    ORDINARY estimation error, not a stress — the US equity risk premium
+    carries a standard error of 1.94 points over 63 years of data. So the
+    corners of a +-1 point / +-2 point box are evaluated and the span
+    reported. "Between 142 and 198" is honest; "170" is not.
+    """
+    vals = []
+    for dw in (-d_wacc, 0.0, d_wacc):
+        for dg in (-d_growth, 0.0, d_growth):
+            w = wacc + dw
+            if w <= 0:
+                continue
+            v, _, _ = dcf_equity_value(row, w, max(growth + dg, 0.0), rf)
+            if v == v:
+                vals.append(v)
+    if not vals:
+        return np.nan, np.nan
+    return float(min(vals)), float(max(vals))
+
+
+def implied_growth(row, wacc: float, rf: float, market_cap: float,
+                   borne: float = 1.0, iters: int = 18) -> float:
+    """
+    The growth the CURRENT PRICE implies, by bisection on the DCF.
+
+    Inverting the question changes what the uncertainty attaches to: instead
+    of "what is it worth", which has no stable answer, "what is the market
+    paying for" — comparable against what the company has actually
+    delivered, in the same units.
+
+    It does NOT buy precision, and that should be stated wherever the number
+    is shown: one point of discount rate moves this by about 6 points,
+    against a typical gap of 17. That is the mirror of the model's own
+    stability — 2 points of growth move the value only 6%, so recovering
+    growth from a value amplifies any error by the same inverse factor.
+
+    The internal growth caps are lifted here (cap_growth=False): capping at
+    15% makes any answer above it unreachable and the search saturates at
+    its bound, which is what a first attempt did on most of the S&P 500.
+    """
+    if not (market_cap == market_cap and market_cap > 0 and wacc > 0):
+        return np.nan
+    # Already worth more than the market pays at zero growth: the price
+    # implies no growth or decline, which this model floors at zero and so
+    # cannot express. Returning 0.0 would read as a measurement; it is a
+    # floor.
+    v0, _, _ = dcf_equity_value(row, wacc, 0.0, rf, cap_growth=False)
+    if v0 != v0:
+        return np.nan
+    if v0 >= market_cap:
+        return np.nan
+
+    lo, hi = 0.0, float(borne)
+    atteint = False
+    for _ in range(iters):
+        mid = (lo + hi) / 2.0
+        v, _, _ = dcf_equity_value(row, wacc, mid, rf, cap_growth=False)
+        if v != v:
+            return np.nan
+        atteint = atteint or v >= market_cap
+        if v < market_cap:
+            lo = mid
+        else:
+            hi = mid
+    g = (lo + hi) / 2.0
+    # Saturated at the bound: the price implies more growth than the search
+    # allowed, so the number is a floor and not an estimate.
+    return np.nan if not atteint else float(g)
+
+
 def company_growth(row, min_years: int = 3) -> float:
     """
     One growth estimate per company: the median of the trend measures that
@@ -1155,7 +1233,12 @@ def valuation_screen(
             # spread says so rather than one of them being quietly preferred.
             "dcf_equity", "dcf_target_factor", "dcf_divergence_pct",
             "dcf_terminal_share", "dcf_wacc", "dcf_growth", "dcf_growth_src",
-            "dcf_reason", "model_spread_pct"]
+            "dcf_reason", "model_spread_pct",
+            # The span across the plausible box of the two inputs, and the
+            # growth the current price implies. A point estimate invites
+            # being read as a measurement; neither of these does.
+            "dcf_low_factor", "dcf_high_factor",
+            "dcf_implied_growth", "dcf_growth_gap_pts"]
     if fundamentals is None or fundamentals.empty or not calibration:
         return pd.DataFrame(columns=cols)
 
@@ -1258,7 +1341,17 @@ def valuation_screen(
         d_dcf = (f_dcf - 1.0) * 100.0 if f_dcf == f_dcf else np.nan
         ecart = ((v_dcf - val) / abs(val) * 100.0
                  if (v_dcf == v_dcf and val == val and val != 0) else np.nan)
-        bloc_dcf = {"dcf_equity": v_dcf, "dcf_target_factor": f_dcf,
+        lo_v, hi_v = ((np.nan, np.nan) if g_dcf != g_dcf
+                      else dcf_range(row, w_dcf, g_dcf, rf))
+        f_lo = (lo_v / mc) if (lo_v == lo_v and mc == mc and mc > 0) else np.nan
+        f_hi = (hi_v / mc) if (hi_v == hi_v and mc == mc and mc > 0) else np.nan
+        g_impl = implied_growth(row, w_dcf, rf, mc)
+        gap = ((g_impl - g_dcf) * 100.0
+               if (g_impl == g_impl and g_dcf == g_dcf) else np.nan)
+
+        bloc_dcf = {"dcf_low_factor": f_lo, "dcf_high_factor": f_hi,
+                    "dcf_implied_growth": g_impl, "dcf_growth_gap_pts": gap,
+                    "dcf_equity": v_dcf, "dcf_target_factor": f_dcf,
                     "dcf_divergence_pct": d_dcf, "dcf_terminal_share": part_t,
                     "dcf_wacc": w_dcf, "dcf_growth": g_dcf,
                     "dcf_growth_src": g_src, "dcf_reason": raison_dcf,
