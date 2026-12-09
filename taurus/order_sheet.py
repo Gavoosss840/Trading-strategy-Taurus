@@ -448,6 +448,12 @@ def build_rows(
                                 if (factors is not None
                                     and "Mkt-RF" in factors.columns) else None),
                 factors=factors, cfg=cfg,
+                # Without this the DCF discounts at the flat 5% premium and a
+                # single factor — not the five-factor cost of equity it was
+                # built for, which only exists when a region is named. The
+                # column was being produced with a discount rate I had twice
+                # described as corrected and which was not.
+                region=getattr(ucfg, "region", None),
             )
         else:
             logger.warning(
