@@ -29,6 +29,17 @@ class UniverseConfig:
     ticker_col_index:     int   = 0        # column index of ticker in Wikipedia table
     min_market_cap_usd:   float = 2e9
     min_lot_size:         int   = 1        # minimum order size (TSE=100, most others=1)
+    # IBKR minimum commission per order, in the venue's currency, under the
+    # TIERED plan — the cheaper of the two and open to every account. Taken
+    # from IBKR's own schedule: 0.35 USD for US stocks (capped at 1% of the
+    # trade), 1.25 EUR across the euro zone, 1.00 GBP on the LSE, 80 JPY on
+    # the TSE. Under the FIXED plan these become 1.00 / 3.00 / 3.00 / 80,
+    # which roughly triples the capital a European line needs.
+    #
+    # This is what decides the smallest line a venue can carry: below
+    # min_commission / target_bps the commission alone exceeds the frictions
+    # the backtest assumes, so the measured performance no longer applies.
+    ibkr_min_commission:  float = 0.35     # in `currency`, tiered plan
     nav_scale:            float = 1.0     # multiply NAV to match price units (LSE=100: GBP→GBp pence)
     multi_currency:       bool  = False   # True: lines quote in several currencies, so `currency` is
                                           # the BASE currency for the NAV and each price is converted
@@ -137,6 +148,11 @@ class TaurusConfig:
     # on ten years of one sample and score +0.154, i.e. 0.001 better. Taking a
     # grid maximum in-sample is how this project produced a -97% backtest, and
     # 0.001 of Sharpe is not evidence of anything.
+    # Below this many names per leg a universe is dropped rather than run
+    # small: the sweep shows the RETURN collapsing there, not just the
+    # Sharpe — 2.30 at 15 names against 1.96 at 10 and 1.05 at 3 — so a
+    # starved universe damages the book instead of diluting it.
+    n_floor_per_leg: int = 15
     n_target:               int   = 35
     max_universe_fraction:  float = 0.50
 
