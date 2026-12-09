@@ -101,15 +101,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sheet", default=None,
                    help="execute-sheet: the order sheet to execute. Defaults "
                         "to output/ordres_<today>.xlsx.")
-    p.add_argument("--no-adapt-to-nav", dest="adapt_to_nav",
-                   action="store_false", default=True,
-                   help="orders: do NOT fit the number of names to the "
-                        "account size. By default a universe that cannot "
-                        "fund the floor of names per leg is dropped and its "
-                        "weight redistributed, because below that floor the "
-                        "commission alone exceeds the frictions the backtest "
-                        "assumes and the measured performance no longer "
-                        "describes what is traded.")
     p.add_argument("--no-protective", action="store_true",
                    help="accepted and ignored. This book holds no stops and "
                         "no take-profits; no code path places one, so there "
@@ -1723,10 +1714,7 @@ def run_beta(args, cfg) -> None:
             logger.error("[%s] Unknown universe (%s) — skipped.", name, e)
             continue
         ucfg     = udef.config
-        _n = n_par_univers.get(name)
-        ucfg_cfg = dataclasses.replace(
-            cfg, n_longs=ucfg.n_longs, n_shorts=ucfg.n_shorts,
-            **({"n_target": _n} if _n else {}))
+        ucfg_cfg = dataclasses.replace(cfg, n_longs=ucfg.n_longs, n_shorts=ucfg.n_shorts)
 
         pos, plein, source = load_positions_from_ibkr(ucfg_cfg, universe=name)
         if source in ("IBKR unreachable", "IBKR unavailable"):
@@ -1879,16 +1867,6 @@ def run_beta(args, cfg) -> None:
               + ", ".join(sans_beta[:12]))
 
 
-# Median share price per universe, in the quote currency's MAJOR unit,
-# measured 2026-12 from the price history. Only the lot floor uses it, and
-# only Tokyo has a lot above one — so this matters for nikkei225 and is
-# nearly inert elsewhere. Refresh it when prices have moved a lot.
-_PRIX_MEDIAN_DEFAUT = {
-    "sp500": 153.49, "nasdaq100": 185.39, "stoxx_eur": 44.76,
-    "stoxx_uk": 964.40, "nikkei225": 3313.00,
-}
-
-
 def run_orders(args, cfg) -> None:
     """
     Produce the month's positions as an Excel workbook instead of trading them.
@@ -2000,59 +1978,6 @@ def run_orders(args, cfg) -> None:
             "will differ; set them by hand if that matters.", len(hist),
         )
 
-    # ── Fit the book to the capital ──────────────────────────────────────
-    # A universe's share of the NAV has to pay for its lines, and a line has
-    # a floor: the lot in Tokyo, the broker's minimum commission everywhere
-    # else. Below it the commission alone exceeds the frictions the backtest
-    # assumes, so the measured performance stops describing what is traded.
-    # A universe that cannot fund the floor is dropped and its weight handed
-    # to the others rather than left parked in cash.
-    from taurus.scheduler import capital_adapted_plan, universe_line_minimum
-
-    n_par_univers: dict = {}
-    if getattr(args, "adapt_to_nav", True) and nav_base and nav_base > 0:
-        mins = {}
-        for name in universes:
-            try:
-                uc = REGISTRY.get(name).config
-            except Exception:
-                continue
-            px_med = float(getattr(uc, "median_price_estimate", 0.0) or 0.0)
-            if px_med <= 0:
-                px_med = _PRIX_MEDIAN_DEFAUT.get(name, 0.0)
-            fx = _fx(uc.currency, base_currency) or 1.0
-            minor = float(getattr(uc, "nav_scale", 1.0) or 1.0)
-            mins[name] = universe_line_minimum(
-                uc, px_med / max(minor, 1.0), fx,
-                target_bps=float(getattr(cfg, "total_cost_bps", 15.0)))
-        # Correlations from the same history the weights come from, so a
-        # universe that has to go is the one whose loss costs the least
-        # diversification rather than the one that frees the most cash.
-        _hist = None
-        try:
-            import pandas as _pd
-            if len(hist) >= 2:
-                _hist = _pd.DataFrame(hist).dropna()
-        except Exception:
-            _hist = None
-        w2, n_par_univers, retires = capital_adapted_plan(
-            weights, float(nav_base), mins,
-            n_floor=int(getattr(cfg, "n_floor_per_leg", 15)),
-            n_cap=int(getattr(cfg, "n_target", 35)),
-            history=_hist)
-        if retires:
-            logger.warning(
-                "NAV %s %s cannot fund %s at %d names per leg — dropped, and "
-                "their weight redistributed. Minimum per line: %s",
-                f"{nav_base:,.0f}", base_currency, ", ".join(retires),
-                int(getattr(cfg, "n_floor_per_leg", 15)),
-                "  ".join(f"{k}={v:,.0f}" for k, v in sorted(mins.items())))
-            universes = [u for u in universes if u not in retires]
-            weights = w2
-        if n_par_univers:
-            logger.info("Names per leg, fitted to the NAV: %s",
-                        "  ".join(f"{k}={v}" for k, v in sorted(n_par_univers.items())))
-
     rows_by_universe: dict = {}
     for name in universes:
         try:
@@ -2061,10 +1986,7 @@ def run_orders(args, cfg) -> None:
             logger.error("[%s] Unknown universe (%s) — skipped.", name, e)
             continue
         ucfg = udef.config
-        _n = n_par_univers.get(name)
-        ucfg_cfg = dataclasses.replace(
-            cfg, n_longs=ucfg.n_longs, n_shorts=ucfg.n_shorts,
-            **({"n_target": _n} if _n else {}))
+        ucfg_cfg = dataclasses.replace(cfg, n_longs=ucfg.n_longs, n_shorts=ucfg.n_shorts)
 
         warm = ucfg_cfg.lookback_months + ucfg_cfg.momentum_months + 6
         start = (pd.Timestamp(as_of) - pd.DateOffset(months=warm)).strftime("%Y-%m-%d")
