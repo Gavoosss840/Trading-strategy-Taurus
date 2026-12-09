@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
-    p.add_argument("--mode",    choices=["snapshot", "backtest", "live", "report", "live-report", "calibrate", "orders", "flatten", "force-rebalance", "check-protective", "refresh-protective", "backfill-returns", "beta", "cancel-orders", "execute-sheet"], default="backtest")
+    p.add_argument("--mode",    choices=["snapshot", "backtest", "live", "report", "live-report", "calibrate", "orders", "flatten", "force-rebalance", "check-protective", "refresh-protective", "backfill-returns", "beta", "cancel-orders", "execute-sheet", "fees"], default="backtest")
     p.add_argument("--from-ibkr", action="store_true",
                    help="orders: read the held positions from IBKR instead of a "
                         "file. READ-ONLY — it reads and disconnects, it never "
@@ -1498,6 +1498,103 @@ def run_execute_sheet(args, cfg) -> None:
             pass
 
 
+def run_fees(args, cfg) -> None:
+    """
+    What the account was ACTUALLY charged, per venue, read from its fills.
+
+    IBKR's public pricing pages refuse automated requests, and a rate quoted
+    from memory is not a measurement. The broker reports a commission with
+    every execution, so the account itself is the better source: it carries
+    this account's own tier, venue and currency rather than a headline rate.
+
+    Read-only. It connects, reads executions, and disconnects.
+
+    One caveat worth stating where the number is read: a PAPER account
+    SIMULATES commissions. The venue-by-venue shape is informative, the
+    absolute level should be confirmed against a real statement before any
+    capital decision rests on it. Government transaction taxes — UK stamp
+    duty on purchases, the French, Italian and Spanish financial transaction
+    taxes — may be reported separately from commission, or not at all on a
+    paper account; a line that is absent here is not a cost that is absent
+    in reality.
+    """
+    from collections import defaultdict
+
+    from taurus.execution import IBKRConnection
+
+    conn = IBKRConnection(cfg)
+    if not conn.ensure_connected():
+        logger.error("Cannot reach IBKR TWS/Gateway — is it running and the "
+                     "API enabled?")
+        return
+    try:
+        try:
+            fills = conn.ib.fills()
+        except Exception as e:
+            logger.error("Could not read executions: %s", e)
+            return
+        if not fills:
+            print("\nNo execution in this session's window. IBKR serves the "
+                  "current day by default; run this after a rebalance, or "
+                  "export a statement for a longer period.")
+            return
+
+        par_place = defaultdict(lambda: {"n": 0, "comm": 0.0, "notionnel": 0.0,
+                                         "devise": "", "achats": 0, "ventes": 0})
+        sans_comm = 0
+        for f in fills:
+            ex = getattr(f, "execution", None)
+            cr = getattr(f, "commissionReport", None)
+            if ex is None:
+                continue
+            place = (getattr(f.contract, "primaryExchange", "")
+                     or getattr(ex, "exchange", "") or "?")
+            b = par_place[place]
+            b["n"] += 1
+            qte = abs(float(getattr(ex, "shares", 0) or 0))
+            prix = float(getattr(ex, "price", 0) or 0)
+            b["notionnel"] += qte * prix
+            b["devise"] = getattr(f.contract, "currency", "") or b["devise"]
+            if str(getattr(ex, "side", "")).upper().startswith("B"):
+                b["achats"] += 1
+            else:
+                b["ventes"] += 1
+            c = getattr(cr, "commission", None) if cr is not None else None
+            if c is None or c != c:
+                sans_comm += 1
+            else:
+                b["comm"] += abs(float(c))
+
+        print(f"\n{len(fills)} execution(s) lue(s) sur le compte "
+              f"{'PAPIER' if not conn.is_live else 'REEL'}.")
+        if sans_comm:
+            print(f"{sans_comm} sans rapport de commission — non comptees.")
+        print(f"\n{'place':12s} {'ordres':>7s} {'achats':>7s} {'ventes':>7s} "
+              f"{'commission':>12s} {'notionnel':>14s} {'en bps':>8s} {'par ordre':>10s}")
+        tot_c = tot_n = 0.0
+        for place, b in sorted(par_place.items(),
+                               key=lambda kv: -kv[1]["notionnel"]):
+            bps = (b["comm"] / b["notionnel"] * 10_000) if b["notionnel"] > 0 else float("nan")
+            print(f"{place:12s} {b['n']:7d} {b['achats']:7d} {b['ventes']:7d} "
+                  f"{b['comm']:11,.2f}{b['devise']:>1s} {b['notionnel']:14,.0f} "
+                  f"{bps:8.1f} {b['comm']/max(b['n'],1):10,.2f}")
+            tot_c += b["comm"]; tot_n += b["notionnel"]
+        if tot_n > 0:
+            print(f"{'TOTAL':12s} {sum(b['n'] for b in par_place.values()):7d} "
+                  f"{'':7s} {'':7s} {tot_c:12,.2f} {tot_n:14,.0f} "
+                  f"{tot_c/tot_n*10_000:8.1f}")
+            print(f"\nLe backtest suppose {cfg.transaction_cost_bps:.0f} bps de "
+                  f"frais plus {cfg.slippage_bps:.0f} bps de slippage a l'aller, "
+                  f"soit {cfg.total_cost_bps:.0f} bps. La colonne 'en bps' "
+                  f"ci-dessus ne couvre QUE la commission : le slippage et les "
+                  f"taxes de transaction s'y ajoutent.")
+    finally:
+        try:
+            conn.ib.disconnect()
+        except Exception:
+            pass
+
+
 def run_cancel_orders(args, cfg) -> None:
     """
     List, and optionally cancel, every open order sitting in the account.
@@ -2482,6 +2579,8 @@ def main() -> None:
         run_refresh_protective(args, cfg)
     elif args.mode == "beta":
         run_beta(args, cfg)
+    elif args.mode == "fees":
+        run_fees(args, cfg)
     elif args.mode == "cancel-orders":
         run_cancel_orders(args, cfg)
     elif args.mode == "execute-sheet":
