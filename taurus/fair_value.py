@@ -1,0 +1,323 @@
+"""
+Standalone fair-value estimate for one company, for callers outside Taurus.
+
+Built for the dashboard, which asks a different question from the strategy.
+The strategy needs a RANKING and is indifferent to the level; a person
+deciding what to buy needs a price, and a price is only honest with the
+width of its error attached.
+
+Two modes, and the difference between them is the whole point.
+
+    fair_value("AAPL")                      # mode "estimated"
+    fair_value("AAPL", required_return=.09) # mode "required"
+
+ESTIMATED discounts at a cost of equity built from the company's beta and
+the region's long-run factor premia. It answers "what is this worth", and
+that question has no tight answer: one point of discount rate moves the
+value 15-20%, and one point IS the ordinary estimation error — the US
+equity risk premium carries a standard error of 1.94 points over 63 years
+of data, so no amount of care shrinks it. Expect a band near +-25%.
+
+REQUIRED discounts at a rate the CALLER states. The rate stops being an
+estimate and becomes a decision — "I want 9% on this" — so its error
+leaves the calculation entirely. What remains is the uncertainty in
+growth, measured at about +-6% of value for +-2 points of growth. That is
+the mode a discretionary dashboard wants, and it is the only one that gets
+near a +-5% band honestly.
+
+Both modes return the band, its width, and the inputs that produced it.
+Nothing here returns a bare number.
+
+The valuation itself is taurus.valuation.dcf_equity_value: EBIT to NOPAT,
+reinvestment derived from growth through g = ROIC x reinvestment, ten
+explicit years fading to perpetual growth capped at the risk-free rate,
+Gordon terminal with no excess return surviving, less net debt. Its
+limits are documented there and they apply here unchanged — in
+particular the terminal value is typically 55-70% of the answer, and the
+figure is reported so the reader can see how much of the price is an
+assumption about perpetuity.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+from .config import DEFAULT_CONFIG, TaurusConfig
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["fair_value", "fair_value_batch"]
+
+# Band of input uncertainty explored by default.
+#  - growth: +-2 points, roughly the spread between the trend measures of
+#    one company (revenue, EBIT and equity rarely agree inside that).
+#  - rate: +-1 point, the ordinary estimation error of a cost of equity.
+#    Ignored in "required" mode, where the caller has fixed the rate.
+DEFAUT_D_GROWTH = 0.02
+DEFAUT_D_WACC = 0.01
+
+
+def _fx(de: str, vers: str) -> float:
+    if not de or not vers or de == vers:
+        return 1.0
+    try:
+        from .order_sheet import _fx as _fx_sheet
+        r = _fx_sheet(de, vers)
+        return float(r) if r else 1.0
+    except Exception:
+        return 1.0
+
+
+def _beta_du_titre(ticker: str, universe: str, cfg: TaurusConfig) -> Optional[float]:
+    """Own beta over the regression window, against the universe's market."""
+    try:
+        from .universe import REGISTRY
+        udef = REGISTRY.get(universe)
+        fin = pd.Timestamp.today().normalize()
+        deb = fin - pd.DateOffset(months=cfg.lookback_months + 8)
+        px = udef.get_prices(deb.strftime("%Y-%m-%d"), fin.strftime("%Y-%m-%d"),
+                             tickers=[ticker], cfg=cfg)
+        fac = udef.get_ff5_factors(deb.strftime("%Y-%m-%d"),
+                                   fin.strftime("%Y-%m-%d"), cfg=cfg)
+        if px is None or px.empty or ticker not in px.columns:
+            return None
+        r = px[ticker].pct_change().dropna().tail(cfg.lookback_months)
+        m = (fac["Mkt-RF"] + fac["RF"]).dropna()
+        c = r.index.intersection(m.index)
+        if len(c) < 24:
+            return None
+        y, x = r.loc[c].values, m.loc[c].values
+        X = np.column_stack([np.ones(len(x)), x])
+        b, *_ = np.linalg.lstsq(X, y, rcond=None)
+        return float(np.clip(b[1], 0.20, 3.00))
+    except Exception as e:
+        logger.debug("own beta failed for %s: %s", ticker, e)
+        return None
+
+
+def fair_value(
+    ticker: str,
+    *,
+    universe: str = "sp500",
+    required_return: Optional[float] = None,
+    growth: Optional[float] = None,
+    beta: Optional[float] = None,
+    risk_free: Optional[float] = None,
+    horizon: int = 10,
+    d_growth: float = DEFAUT_D_GROWTH,
+    d_wacc: float = DEFAUT_D_WACC,
+    row: Optional[pd.Series] = None,
+    cfg: TaurusConfig = DEFAULT_CONFIG,
+) -> Dict:
+    """
+    Fair value per share for one company, with the band around it.
+
+    required_return
+        None  -> the rate is ESTIMATED from beta and the region's long-run
+                 factor premia. The band then includes the rate's own error
+                 and runs near +-25%. Use it to see what the market's own
+                 assumptions have to be.
+        0.09  -> the rate is GIVEN. Its error leaves the calculation, the
+                 band comes from growth alone and runs near +-6%. Use it to
+                 answer "what is this worth to me at 9%".
+
+    growth, beta, risk_free
+        Override what would otherwise be measured. growth is the annual
+        rate of the explicit phase; passing it makes the result fully
+        reproducible, which a dashboard may prefer to a figure that moves
+        when the data provider updates.
+
+    Returns a dict. Always present: ticker, ok, reason. When ok:
+    fair_value, low, high, band_pct, currency, price, upside_pct,
+    mode, wacc, cost_of_equity, growth, growth_source, terminal_share,
+    implied_growth, growth_gap_pts, equity_value, market_cap.
+
+    band_pct is the half-width as a percentage of the central value, so
+    "fair value 142, band_pct 24" reads as 142 give or take 24%.
+    """
+    from .data import _fetch_single_fundamental
+    from .universe import REGISTRY, ticker_market
+    from .valuation import (FF5_PRICED, company_growth, dcf_equity_value,
+                            implied_growth, long_run_premia,
+                            wacc_from_cost_of_equity)
+
+    out: Dict = {"ticker": ticker, "ok": False, "reason": "",
+                 "mode": "required" if required_return is not None else "estimated"}
+
+    try:
+        ucfg = REGISTRY.get(universe).config
+    except Exception as e:
+        out["reason"] = f"unknown universe {universe!r} ({e})"
+        return out
+
+    if row is None:
+        try:
+            rec = _fetch_single_fundamental(ticker)
+        except Exception as e:
+            out["reason"] = f"fundamentals unavailable ({type(e).__name__})"
+            return out
+        if not rec:
+            out["reason"] = "fundamentals unavailable"
+            return out
+        row = pd.Series(rec)
+
+    mc = float(row.get("market_cap", np.nan) or np.nan)
+    shares = float(row.get("shares_outstanding", np.nan) or np.nan)
+    _sym, ccy, minor, _pri = ticker_market(ticker, ucfg)
+    out["currency"] = ccy
+
+    # ── Risk-free ────────────────────────────────────────────────────────
+    rf = risk_free
+    if rf is None:
+        try:
+            fin = pd.Timestamp.today().normalize()
+            deb = fin - pd.DateOffset(months=24)
+            fac = REGISTRY.get(universe).get_ff5_factors(
+                deb.strftime("%Y-%m-%d"), fin.strftime("%Y-%m-%d"), cfg=cfg)
+            rf = float(fac["RF"].dropna().iloc[-1]) * 12.0
+        except Exception:
+            rf = float(getattr(cfg, "risk_free_rate", 0.045))
+    out["risk_free"] = float(rf)
+
+    # ── Cost of equity ───────────────────────────────────────────────────
+    if required_return is not None:
+        ke = float(required_return)
+        if ke <= rf:
+            out["reason"] = (f"required_return {ke:.2%} is at or below the "
+                             f"risk-free rate {rf:.2%}")
+            return out
+    else:
+        b = beta if beta is not None else _beta_du_titre(ticker, universe, cfg)
+        if b is None:
+            b = 1.0
+            out.setdefault("notes", []).append(
+                "own beta not measurable; 1.0 assumed")
+        prem = {}
+        try:
+            tbl = long_run_premia(cfg)
+            region = getattr(ucfg, "region", None)
+            if not tbl.empty and region in tbl.index:
+                erp = float(tbl.loc[region, "Mkt-RF"])
+                prem = {c: float(tbl.loc[region, c]) for c in FF5_PRICED
+                        if c in tbl.columns}
+            else:
+                erp = 0.05
+        except Exception:
+            erp = 0.05
+        # Only the market term is company-specific here: the four other
+        # loadings would each need their own regression on one stock, and a
+        # 42-month estimate of four betas is noise. The sector pooling that
+        # the strategy uses is not available for a lone ticker, so they are
+        # left out rather than guessed, and the omission is reported.
+        ke = rf + float(np.clip(b, 0.20, 3.00)) * erp
+        out["beta"] = float(b)
+        out["equity_risk_premium"] = float(erp)
+        if prem:
+            out.setdefault("notes", []).append(
+                "SMB/HML/RMW/CMA omitted: no sector pool for a single ticker")
+    ke = float(np.clip(ke, rf + 0.02, 0.30))
+    out["cost_of_equity"] = ke
+
+    wacc = wacc_from_cost_of_equity(row, ke, rf)
+    out["wacc"] = float(wacc)
+
+    # ── Growth ───────────────────────────────────────────────────────────
+    if growth is None:
+        g, src = company_growth(row)
+        if g != g:
+            out["reason"] = ("no growth estimate: the panel carries neither a "
+                             "multi-year trend nor a usable year-on-year change")
+            return out
+    else:
+        g, src = float(growth), "given"
+    out["growth"] = float(g)
+    out["growth_source"] = src
+
+    # ── Central value and band ───────────────────────────────────────────
+    v, part, raison = dcf_equity_value(row, wacc, g, rf, horizon=horizon)
+    if v != v:
+        out["reason"] = raison or "not valued"
+        return out
+
+    # The band is built around the EFFECTIVE growth, after the model's own
+    # caps. dcf_equity_value holds growth at min(15%, ROIC) because growth
+    # beyond the return on capital cannot be funded — so perturbing a 21.9%
+    # trend by +-2 points leaves all three inputs clipped to the same value
+    # and the band collapses to zero. Microsoft reported +-0.0% that way,
+    # which is false precision of exactly the kind this module exists to
+    # avoid. The cap is applied here first, then perturbed.
+    from .valuation import roic as _roic
+    r0 = _roic(row)
+    if not (r0 == r0) or r0 <= 0:
+        r0 = wacc
+    r0 = float(np.clip(r0, 0.02, 0.60))
+    g_eff = float(np.clip(g, 0.0, min(0.15, r0)))
+    out["growth_effective"] = g_eff
+    if abs(g_eff - g) > 1e-9:
+        out.setdefault("notes", []).append(
+            f"growth capped from {g:.1%} to {g_eff:.1%} "
+            f"(cannot exceed ROIC {r0:.1%}, nor 15%)")
+
+    dw = 0.0 if required_return is not None else float(d_wacc)
+    vals = []
+    for ddw in ({0.0} if dw == 0 else {-dw, 0.0, dw}):
+        for ddg in (-float(d_growth), 0.0, float(d_growth)):
+            w2 = wacc + ddw
+            if w2 <= 0:
+                continue
+            g2 = float(np.clip(g_eff + ddg, 0.0, min(0.15, r0)))
+            vv, _p, _r = dcf_equity_value(row, w2, g2, rf, horizon=horizon)
+            if vv == vv:
+                vals.append(vv)
+    lo, hi = (min(vals), max(vals)) if vals else (np.nan, np.nan)
+    if vals and abs(hi - lo) < 1e-9 and len(vals) > 1:
+        out.setdefault("notes", []).append(
+            "band is degenerate: every perturbation hit the same cap")
+
+    # ── Per share ────────────────────────────────────────────────────────
+    # Through shares outstanding when it is known, otherwise through the
+    # ratio to market cap, which is dimensionless and therefore immune to
+    # the pence-versus-pounds trap that catches London.
+    px = float(row.get("price", np.nan) or np.nan)
+    if not (px == px) and mc == mc and shares == shares and shares > 0:
+        px = mc / shares
+    par_action = None
+    if shares == shares and shares > 0:
+        par_action = (v / shares, lo / shares, hi / shares)
+    elif mc == mc and mc > 0 and px == px:
+        par_action = (px * v / mc, px * lo / mc, px * hi / mc)
+
+    out["equity_value"] = float(v)
+    out["market_cap"] = float(mc) if mc == mc else None
+    out["terminal_share"] = float(part)
+    if par_action:
+        out["fair_value"], out["low"], out["high"] = [float(x) for x in par_action]
+        if out["fair_value"] > 0:
+            out["band_pct"] = float(
+                (out["high"] - out["low"]) / 2.0 / out["fair_value"] * 100.0)
+    if px == px:
+        out["price"] = float(px)
+        if out.get("fair_value"):
+            out["upside_pct"] = float((out["fair_value"] / px - 1.0) * 100.0)
+
+    # ── What the current price is paying for ─────────────────────────────
+    gi = implied_growth(row, wacc, rf, mc) if (mc == mc and mc > 0) else np.nan
+    out["implied_growth"] = float(gi) if gi == gi else None
+    out["growth_gap_pts"] = float((gi - g) * 100.0) if gi == gi else None
+
+    out["ok"] = True
+    return out
+
+
+def fair_value_batch(tickers: List[str], **kw) -> pd.DataFrame:
+    """fair_value over several tickers, as a frame. Failures keep their row."""
+    lignes = [fair_value(t, **kw) for t in tickers]
+    df = pd.DataFrame(lignes).set_index("ticker")
+    cols = [c for c in ("ok", "fair_value", "low", "high", "band_pct", "price",
+                        "upside_pct", "currency", "mode", "wacc", "growth",
+                        "growth_source", "terminal_share", "implied_growth",
+                        "growth_gap_pts", "reason") if c in df.columns]
+    return df[cols + [c for c in df.columns if c not in cols]]
