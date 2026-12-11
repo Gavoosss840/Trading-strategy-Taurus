@@ -106,6 +106,8 @@ def fair_value(
     growth: Optional[float] = None,
     beta: Optional[float] = None,
     risk_free: Optional[float] = None,
+    price: Optional[float] = None,
+    market_cap: Optional[float] = None,
     horizon: int = 10,
     d_growth: float = DEFAUT_D_GROWTH,
     d_wacc: float = DEFAUT_D_WACC,
@@ -123,6 +125,14 @@ def fair_value(
         0.09  -> the rate is GIVEN. Its error leaves the calculation, the
                  band comes from growth alone and runs near +-6%. Use it to
                  answer "what is this worth to me at 9%".
+
+    price, market_cap
+        Supply them rather than have them fetched. The provider's `info`
+        endpoint is throttled long before its statements are, and when it
+        fails the market cap comes back empty — which silently costs the
+        current price, the upside and the implied growth. A dashboard
+        already holds prices; passing one makes the answer complete and
+        independent of that quota.
 
     growth, beta, risk_free
         Override what would otherwise be measured. growth is the annual
@@ -164,8 +174,15 @@ def fair_value(
             return out
         row = pd.Series(rec)
 
-    mc = float(row.get("market_cap", np.nan) or np.nan)
+    # A dashboard already has prices, and the provider's `info` endpoint is
+    # the first thing to be throttled — market cap comes back null exactly
+    # when the quota is spent, which takes the current price, the upside and
+    # the implied growth with it. So the caller can supply either.
     shares = float(row.get("shares_outstanding", np.nan) or np.nan)
+    mc = float(market_cap) if market_cap else float(
+        row.get("market_cap", np.nan) or np.nan)
+    if not (mc == mc) and price and shares == shares and shares > 0:
+        mc = float(price) * shares
     _sym, ccy, minor, _pri = ticker_market(ticker, ucfg)
     out["currency"] = ccy
 
@@ -281,7 +298,7 @@ def fair_value(
     # Through shares outstanding when it is known, otherwise through the
     # ratio to market cap, which is dimensionless and therefore immune to
     # the pence-versus-pounds trap that catches London.
-    px = float(row.get("price", np.nan) or np.nan)
+    px = float(price) if price else float(row.get("price", np.nan) or np.nan)
     if not (px == px) and mc == mc and shares == shares and shares > 0:
         px = mc / shares
     par_action = None

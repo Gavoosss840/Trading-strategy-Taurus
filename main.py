@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
-    p.add_argument("--mode",    choices=["snapshot", "backtest", "live", "report", "live-report", "calibrate", "orders", "flatten", "force-rebalance", "check-protective", "refresh-protective", "backfill-returns", "beta", "cancel-orders", "execute-sheet", "fees"], default="backtest")
+    p.add_argument("--mode",    choices=["snapshot", "backtest", "live", "report", "live-report", "calibrate", "orders", "flatten", "force-rebalance", "check-protective", "refresh-protective", "backfill-returns", "beta", "cancel-orders", "execute-sheet", "fees", "fair-value"], default="backtest")
     p.add_argument("--from-ibkr", action="store_true",
                    help="orders: read the held positions from IBKR instead of a "
                         "file. READ-ONLY — it reads and disconnects, it never "
@@ -101,6 +101,27 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sheet", default=None,
                    help="execute-sheet: the order sheet to execute. Defaults "
                         "to output/ordres_<today>.xlsx.")
+    p.add_argument("--required-return", type=float, default=None,
+                   help="fair-value: discount at THIS rate instead of an "
+                        "estimated one, e.g. 0.09. The rate stops being an "
+                        "estimate and becomes your decision, which takes its "
+                        "error out of the answer: the band narrows from "
+                        "around +-25%% to +-5%%. Omit it to see what the "
+                        "market's own cost of capital implies, with the wide "
+                        "band that honestly carries.")
+    p.add_argument("--growth", type=float, default=None,
+                   help="fair-value: fix the growth rate of the explicit "
+                        "phase, e.g. 0.06, instead of measuring it. Makes the "
+                        "answer reproducible when the data provider updates.")
+    p.add_argument("--price", type=float, default=None,
+                   help="fair-value: the current price, rather than fetching "
+                        "it. The data provider throttles its quote endpoint "
+                        "long before its statements, and without a price "
+                        "there is no upside and no implied growth. One "
+                        "ticker at a time, since it is one number.")
+    p.add_argument("--json", default=None,
+                   help="fair-value: also write the result as JSON to this "
+                        "path. stdout always carries it.")
     p.add_argument("--no-protective", action="store_true",
                    help="accepted and ignored. This book holds no stops and "
                         "no take-profits; no code path places one, so there "
@@ -1498,6 +1519,68 @@ def run_execute_sheet(args, cfg) -> None:
             pass
 
 
+def run_fair_value(args, cfg) -> None:
+    """
+    Fair value per share, as JSON on stdout. For callers outside Taurus.
+
+    This is the discretionary side of the tool and it touches nothing on
+    the systematic side: the strategy does not import it, no order quantity
+    reads it, and running it changes no file the algorithm uses. It exists
+    so a dashboard in another project can ask for a price without knowing
+    anything about Taurus beyond this command.
+
+        python main.py --mode fair-value --tickers AAPL MSFT \
+            --required-return 0.09 --json out/fv.json
+
+    Every answer carries its band. A bare number would invite being read as
+    a measurement, and a discounted cash flow is not one — see
+    taurus/fair_value.py for what each mode's width actually is and why.
+    """
+    import json
+
+    from taurus.fair_value import fair_value
+
+    tickers = [t.strip() for t in (getattr(args, "tickers", None) or [])
+               if t and t.strip()]
+    if not tickers:
+        logger.error("No ticker. Use --tickers AAPL MSFT ...")
+        return
+
+    uni = (args.universes[0] if getattr(args, "universes", None)
+           else "sp500")
+    resultats = []
+    for t in tickers:
+        try:
+            r = fair_value(t, universe=uni,
+                           required_return=getattr(args, "required_return", None),
+                           growth=getattr(args, "growth", None),
+                           price=(getattr(args, "price", None)
+                                  if len(tickers) == 1 else None),
+                           cfg=cfg)
+        except Exception as e:
+            r = {"ticker": t, "ok": False,
+                 "reason": f"{type(e).__name__}: {e}"}
+        resultats.append(r)
+
+    sortie = json.dumps(resultats, indent=2, default=str, ensure_ascii=False)
+    print(sortie)
+    chemin = getattr(args, "json", None)
+    if chemin:
+        Path(chemin).parent.mkdir(parents=True, exist_ok=True)
+        Path(chemin).write_text(sortie, encoding="utf-8")
+        logger.info("Written to %s", chemin)
+
+    ok = [r for r in resultats if r.get("ok")]
+    if ok:
+        largeurs = [r["band_pct"] for r in ok if r.get("band_pct") is not None]
+        logger.info("%d/%d priced%s", len(ok), len(resultats),
+                    (f", band +-{sum(largeurs)/len(largeurs):.1f}%% on average"
+                     if largeurs else ""))
+    for r in resultats:
+        if not r.get("ok"):
+            logger.warning("%s not priced: %s", r["ticker"], r.get("reason"))
+
+
 def run_fees(args, cfg) -> None:
     """
     What the account was ACTUALLY charged, per venue, read from its fills.
@@ -2579,6 +2662,8 @@ def main() -> None:
         run_refresh_protective(args, cfg)
     elif args.mode == "beta":
         run_beta(args, cfg)
+    elif args.mode == "fair-value":
+        run_fair_value(args, cfg)
     elif args.mode == "fees":
         run_fees(args, cfg)
     elif args.mode == "cancel-orders":

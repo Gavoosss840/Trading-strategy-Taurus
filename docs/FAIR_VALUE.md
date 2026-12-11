@@ -1,0 +1,93 @@
+# `taurus.fair_value` — valorisation pour le tableau de bord
+
+Composant **discrétionnaire**, séparé de l'algorithme. Rien dans Taurus ne
+l'importe, aucune quantité d'ordre ne le lit, et l'appeler ne modifie aucun
+fichier que la stratégie utilise. Il existe pour qu'un tableau de bord
+demande un prix sans rien connaître des internes.
+
+## Deux modes, et la différence est tout le sujet
+
+```python
+from taurus.fair_value import fair_value, fair_value_batch
+
+fair_value("AAPL", required_return=0.09, price=230.0)   # fourchette ±3 à 8 %
+fair_value("AAPL")                                       # fourchette ±15 à 30 %
+```
+
+**`required_return` donné** — le taux d'actualisation cesse d'être une
+estimation et devient votre décision. Son erreur sort du calcul ; il ne
+reste que l'incertitude sur la croissance. **Mesuré : ±3,2 % à ±7,5 %** sur
+AAPL, MSFT, KO, JNJ. C'est le mode d'un choix discrétionnaire.
+
+**`required_return` omis** — le taux est estimé depuis le bêta du titre et
+la prime de marché de long terme de sa région. Répond à « combien ça
+vaut », question qui n'a pas de réponse serrée : un point de taux déplace
+la valeur de 15 à 20 %, et un point *est* l'erreur d'estimation ordinaire
+— la prime de risque américaine porte un écart-type de 1,94 point sur
+63 ans de données. **Mesuré : ±15 % à ±30 %.**
+
+## Ce qu'il renvoie
+
+Toujours `ticker`, `ok`, `reason`. Quand `ok` :
+
+| champ | sens |
+|---|---|
+| `fair_value`, `low`, `high` | prix par action, et sa fourchette |
+| `band_pct` | demi-largeur en % du centre — « 168 ± 7,5 % » |
+| `price`, `upside_pct` | prix actuel et écart au juste prix |
+| `implied_growth`, `growth_gap_pts` | la croissance que le prix actuel suppose, et son écart avec celle que la société a délivrée |
+| `terminal_share` | part du prix venant de la perpétuité, typiquement 0,55 à 0,70 |
+| `wacc`, `cost_of_equity`, `growth`, `growth_source` | les intrants |
+| `notes` | ce que le calcul n'a **pas** pu faire |
+
+Il ne renvoie **jamais un nombre nu**. Un prix sans sa fourchette se lit
+comme une mesure, et un flux de trésorerie actualisé n'en est pas une.
+
+## Paramètres utiles
+
+- `price=` / `market_cap=` — le point de données le plus fragile. Le
+  fournisseur throttle son endpoint de cotation bien avant ses états
+  financiers ; sans prix il n'y a ni `upside_pct` ni `implied_growth`. Un
+  tableau de bord a déjà ses prix : passez-les.
+- `growth=` — fige la croissance, rend la réponse reproductible.
+- `universe=` — fixe la région, la devise et la place. Défaut `sp500`.
+- `required_return=`, `beta=`, `risk_free=`, `horizon=`, `d_growth=`.
+
+## En ligne de commande
+
+```bash
+python main.py --mode fair-value --tickers AAPL MSFT \
+    --required-return 0.09 --json out/fv.json
+```
+
+JSON sur la sortie standard, et dans le fichier si `--json` est donné.
+`--price` ne s'applique qu'à un ticker unique.
+
+## Limites, qui sont celles du modèle et pas de ce module
+
+La valorisation est `taurus.valuation.dcf_equity_value` : EBIT vers NOPAT,
+réinvestissement **déduit** de la croissance par `g = ROIC × réinvestissement`,
+dix ans explicites s'estompant vers une croissance perpétuelle plafonnée au
+taux sans risque, valeur terminale de Gordon sans rente perpétuelle, moins
+la dette nette.
+
+- **La valeur terminale fait 55 à 70 % de la réponse.** Le prix est donc
+  majoritairement une hypothèse sur la perpétuité. `terminal_share` est
+  renvoyé pour que ça se voie.
+- **La croissance est plafonnée** à `min(15 %, ROIC)` : on ne croît pas
+  au-delà de ce que rapporte le capital qui le finance. Quand le plafond
+  mord, une note le dit et la fourchette devient asymétrique.
+- **Pour un titre isolé, les expositions SMB/HML/RMW/CMA sont omises** :
+  estimer quatre bêtas sur 42 mois d'une seule action est du bruit, et le
+  poolage sectoriel de la stratégie n'est pas disponible ici. Une note le
+  signale à chaque appel en mode estimé.
+- **Valeur négative supprimée** : quand la dette nette dépasse la valeur
+  actualisée de l'entreprise, le module renvoie `ok: false` avec le motif
+  plutôt qu'un prix négatif. Ça frappe surtout les foncières, qu'un flux de
+  trésorerie actualisé ne sait pas valoriser — elles relèvent de l'actif net.
+- Mesuré sur le S&P 500, la valeur médiane ressort autour de **0,58× le
+  prix**. Soit le marché est cher sur ces hypothèses, soit le modèle rate
+  encore quelque chose — probablement l'immatériel passé en charges. Ce
+  n'est pas tranché, et le niveau absolu doit être lu avec ça en tête.
+  Le **classement** entre titres est la partie robuste : quand le taux
+  bouge d'un point, seuls 4 à 7 % des verdicts relatifs changent.
