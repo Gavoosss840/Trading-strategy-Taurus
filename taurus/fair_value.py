@@ -71,6 +71,56 @@ def _fx(de: str, vers: str) -> float:
         return 1.0
 
 
+_POOL: Dict[str, Dict] = {}
+
+
+def _pool_sectoriel(universe: str, cfg: TaurusConfig) -> Dict:
+    """Sector asset betas for a universe, built once and kept.
+
+    A single stock's beta over 40 months is mostly noise. Measured on the
+    S&P 500: KO 0.12 with a t of 0.60 and an R-squared of 0.01, JNJ the
+    same, XOM NEGATIVE at -0.48 — four of eight names with no statistical
+    beta at all, and three of them hitting the clip. A cost of capital
+    built on that is wrong exactly on the defensive names a dashboard is
+    most often asked about.
+
+    So the strategy's own method is used instead: pool the betas over a
+    sector, de-lever with the sector's median debt-to-equity, and re-lever
+    on the COMPANY's own debt. Each company still gets its own beta — it
+    comes from its own balance sheet rather than from a noisy regression.
+
+    Costly the first time (the universe's prices and fundamentals), free
+    afterwards, which is what a dashboard calling many tickers wants.
+    """
+    if universe in _POOL:
+        return _POOL[universe]
+    out: Dict = {"betas": {}, "defaut": None, "tax": 0.25}
+    try:
+        from .universe import REGISTRY
+        from .valuation import sector_asset_betas
+        udef = REGISTRY.get(universe)
+        fin = pd.Timestamp.today().normalize()
+        deb = fin - pd.DateOffset(months=cfg.lookback_months + 8)
+        tk = udef.get_tickers(cfg)
+        fund = udef.get_fundamentals(tk, cfg)
+        px = udef.get_prices(deb.strftime("%Y-%m-%d"), fin.strftime("%Y-%m-%d"),
+                             cfg=cfg)
+        fac = udef.get_ff5_factors(deb.strftime("%Y-%m-%d"),
+                                   fin.strftime("%Y-%m-%d"), cfg=cfg)
+        comm = px.columns.intersection(fund.index)
+        r = px[comm].pct_change().dropna(how="all").tail(cfg.lookback_months)
+        mkt = (fac["Mkt-RF"] + fac["RF"]).dropna()
+        b = sector_asset_betas(r, mkt, fund.loc[comm], cfg)
+        if b:
+            out["betas"] = b
+            out["defaut"] = float(np.median(list(b.values())))
+        out["fundamentals"] = fund
+    except Exception as e:
+        logger.debug("sector pool failed for %s: %s", universe, e)
+    _POOL[universe] = out
+    return out
+
+
 def _beta_du_titre(ticker: str, universe: str, cfg: TaurusConfig) -> Optional[float]:
     """Own beta over the regression window, against the universe's market."""
     try:
@@ -105,6 +155,8 @@ def fair_value(
     required_return: Optional[float] = None,
     growth: Optional[float] = None,
     beta: Optional[float] = None,
+    use_sector_beta: bool = True,
+    blume: bool = True,
     risk_free: Optional[float] = None,
     price: Optional[float] = None,
     market_cap: Optional[float] = None,
@@ -207,11 +259,55 @@ def fair_value(
                              f"risk-free rate {rf:.2%}")
             return out
     else:
-        b = beta if beta is not None else _beta_du_titre(ticker, universe, cfg)
+        b, src_b = beta, "given"
+        if b is None:
+            # Sector pool first: de-levered to business risk, re-levered on
+            # this company's own debt. It is the company's beta, from its
+            # balance sheet rather than from 40 noisy monthly observations.
+            pool = _pool_sectoriel(universe, cfg) if use_sector_beta else {}
+            # The sector comes from the POOL, not from the freshly fetched
+            # row. A single-ticker fetch reads it from the provider's quote
+            # endpoint, which is the first thing throttled — AAPL came back
+            # with no sector and silently fell through to the global median.
+            # The pool already holds a sector for every name.
+            sect = str(row.get("sector", "") or "")
+            fp = pool.get("fundamentals")
+            if (not sect) and fp is not None and ticker in getattr(fp, "index", []):
+                sect = str(fp.loc[ticker].get("sector", "") or "")
+            ba = pool.get("betas", {}).get(sect, pool.get("defaut"))
+            if ba is not None:
+                eq = float(row.get("equity_common",
+                                   row.get("total_equity", np.nan)) or np.nan)
+                dette = float(row.get("total_debt", 0.0) or 0.0)
+                tax = float(row.get("effective_tax_rate",
+                                    row.get("tax_rate", 0.25)) or 0.25)
+                de = float(np.clip(dette / eq, 0.0, 10.0)) \
+                    if (eq == eq and eq > 0) else 0.0
+                b = float(ba) * (1.0 + (1.0 - float(np.clip(tax, 0, .6))) * de)
+                src_b = f"sector {sect or 'global median'} re-levered on D/E {de:.2f}"
+        if b is None:
+            b = _beta_du_titre(ticker, universe, cfg)
+            src_b = "own 40-month regression"
+            if b is not None:
+                out.setdefault("notes", []).append(
+                    "own-stock beta: noisy, and meaningless on defensives "
+                    "(KO and JNJ measure 0.12 with t below 1)")
         if b is None:
             b = 1.0
-            out.setdefault("notes", []).append(
-                "own beta not measurable; 1.0 assumed")
+            src_b = "assumed"
+            out.setdefault("notes", []).append("beta not measurable; 1.0 assumed")
+        # Blume shrinkage, as used elsewhere in this project and for the
+        # same reason: a measured beta is noisy and reverts toward one.
+        # Pooling by sector removed the noise but not the window — over
+        # 2023-2026 the market factor explains little even at sector level,
+        # leaving XOM at 0.22 and PG at 0.31, neither credible for an oil
+        # major or a consumer giant. Shrinking lifts them to 0.48 and 0.54.
+        # Skipped when the caller supplied the beta: that is their number.
+        if blume and src_b != "given":
+            brut = float(b)
+            b = 0.67 * brut + 0.33
+            src_b = f"{src_b}, Blume {brut:.2f}->{b:.2f}"
+        out["beta_source"] = src_b
         prem = {}
         try:
             tbl = long_run_premia(cfg)

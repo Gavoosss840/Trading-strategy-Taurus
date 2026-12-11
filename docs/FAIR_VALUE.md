@@ -81,6 +81,19 @@ la dette nette.
   estimer quatre bêtas sur 42 mois d'une seule action est du bruit, et le
   poolage sectoriel de la stratégie n'est pas disponible ici. Une note le
   signale à chaque appel en mode estimé.
+- **Le bêta vient du secteur, réendetté sur la dette propre.** Une
+  régression sur 40 mois d'un seul titre est du bruit : mesuré sur le
+  S&P 500, KO sortait à 0,12 avec un t de 0,60 et un R² de 0,01, et XOM à
+  **−0,48**. Le bêta d'actif est donc mutualisé par secteur, désendetté du
+  levier médian du secteur, puis réendetté sur le D/E de la société, enfin
+  rétréci par Blume (`0,67 × β + 0,33`). `beta_source` trace la chaîne
+  entière. Le premier appel construit le pool (prix et fondamentaux de
+  l'univers) ; les suivants sont gratuits.
+- **Les banques ne sont pas valorisables ici.** JPMorgan renvoie
+  `ok: false, reason: "no EBIT"`. Un établissement financier n'a pas de
+  résultat d'exploitation au sens industriel, et un flux de trésorerie
+  disponible à la firme n'a pas de sens pour lui. Comme les foncières, il
+  relève d'une autre méthode.
 - **Valeur négative supprimée** : quand la dette nette dépasse la valeur
   actualisée de l'entreprise, le module renvoie `ok: false` avec le motif
   plutôt qu'un prix négatif. Ça frappe surtout les foncières, qu'un flux de
