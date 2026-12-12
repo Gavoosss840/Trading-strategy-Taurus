@@ -43,6 +43,36 @@ Toujours `ticker`, `ok`, `reason`. Quand `ok` :
 Il ne renvoie **jamais un nombre nu**. Un prix sans sa fourchette se lit
 comme une mesure, et un flux de trésorerie actualisé n'en est pas une.
 
+## Le taux à exiger
+
+```python
+from taurus.fair_value import suggested_required_return
+suggested_required_return("sp500")
+# {"required_return": 0.1079, "risk_free": 0.0432, "premium": 0.0647, ...}
+```
+
+Taux sans risque + prime de marché de long terme de la région : ce qu'un
+investisseur a historiquement été payé pour porter le risque actions moyen.
+**10,79 % pour les États-Unis.**
+
+Ce n'est **pas** le WACC par titre. Celui-là est estimé et porte son erreur,
+d'où une fourchette de 15 à 30 %. Celui-ci est un **choix**, le même pour
+toutes les sociétés, donc son erreur sort du calcul et la fourchette tombe
+à ~5 %. Le prix à payer : il ignore le risque propre à la société — une
+compagnie des eaux et un fabricant de semi-conducteurs reçoivent le même
+seuil. Pour **comparer** des titres c'est un avantage, l'hypothèse partagée
+s'annule ; pour un verdict absolu sur un titre isolé c'est une
+simplification qu'il faut connaître.
+
+**Au taux suggéré, tout ressort surévalué** — de −17 % à −55 % sur AAPL,
+MSFT, KO, JNJ, XOM, PG et NVDA. C'est mécanique : plus le taux exigé est
+haut, plus tout paraît cher. Affichez donc le **rang**, pas le verdict.
+« La moins chère des sept » tient ; « surévaluée de 40 % » veut dire
+« surévaluée de 40 % *si* 10,79 % est le bon taux », et à 8 % Apple ne
+serait plus qu'à −15 %.
+
+Affichez le taux **à côté** du prix, jamais en réglage caché.
+
 ## Paramètres utiles
 
 - `price=` / `market_cap=` — le point de données le plus fragile. Le

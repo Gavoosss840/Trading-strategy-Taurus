@@ -101,6 +101,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sheet", default=None,
                    help="execute-sheet: the order sheet to execute. Defaults "
                         "to output/ordres_<today>.xlsx.")
+    p.add_argument("--required-return-auto", action="store_true",
+                   help="fair-value: use the risk-free rate plus the "
+                        "region's long-run market premium as the required "
+                        "return, instead of naming one. About 10.8%% for the "
+                        "US. Overridden by --required-return.")
     p.add_argument("--required-return", type=float, default=None,
                    help="fair-value: discount at THIS rate instead of an "
                         "estimated one, e.g. 0.09. The rate stops being an "
@@ -1548,11 +1553,26 @@ def run_fair_value(args, cfg) -> None:
 
     uni = (args.universes[0] if getattr(args, "universes", None)
            else "sp500")
+
+    taux = getattr(args, "required_return", None)
+    if taux is None and getattr(args, "required_return_auto", False):
+        from taurus.fair_value import suggested_required_return
+        sug = suggested_required_return(uni, cfg)
+        taux = sug.get("required_return")
+        if taux:
+            logger.info("Required return %.2f%% = risk-free %.2f%% + %s "
+                        "long-run premium %.2f%%%s", taux * 100,
+                        (sug["risk_free"] or 0) * 100, sug["region"],
+                        (sug["premium"] or 0) * 100,
+                        f" — {sug['note']}" if sug.get("note") else "")
+        else:
+            logger.warning("Auto required return unavailable: %s",
+                           sug.get("note"))
     resultats = []
     for t in tickers:
         try:
             r = fair_value(t, universe=uni,
-                           required_return=getattr(args, "required_return", None),
+                           required_return=taux,
                            growth=getattr(args, "growth", None),
                            price=(getattr(args, "price", None)
                                   if len(tickers) == 1 else None),

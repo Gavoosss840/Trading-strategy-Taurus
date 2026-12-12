@@ -49,7 +49,7 @@ from .config import DEFAULT_CONFIG, TaurusConfig
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["fair_value", "fair_value_batch"]
+__all__ = ["fair_value", "fair_value_batch", "suggested_required_return"]
 
 # Band of input uncertainty explored by default.
 #  - growth: +-2 points, roughly the spread between the trend measures of
@@ -58,6 +58,56 @@ __all__ = ["fair_value", "fair_value_batch"]
 #    Ignored in "required" mode, where the caller has fixed the rate.
 DEFAUT_D_GROWTH = 0.02
 DEFAUT_D_WACC = 0.01
+
+
+def suggested_required_return(universe: str = "sp500",
+                              cfg: TaurusConfig = DEFAULT_CONFIG) -> Dict:
+    """
+    A defensible rate to demand, for a dashboard that has to pick one.
+
+    risk-free + the region's long-run market premium: what an investor has
+    historically been paid for carrying average equity risk. For the US as
+    measured here, 4.32% + 6.47% = 10.79%.
+
+    It is NOT the same object as the per-stock WACC. That one is estimated
+    and carries its own error, which is why its band runs 15-30%. This one
+    is a CHOICE — the same for every company — so its error leaves the
+    calculation and the band narrows to about 7%. The price of that is
+    that it ignores how risky the particular company is: a utility and a
+    semiconductor get the same hurdle. For comparing names that is a
+    feature, since the shared assumption cancels; for an absolute verdict
+    on one name it is a simplification worth knowing about.
+
+    Returns {"required_return", "risk_free", "premium", "region", "note"}.
+    """
+    from .universe import REGISTRY
+    from .valuation import long_run_premia
+
+    out = {"region": None, "risk_free": None, "premium": None,
+           "required_return": None, "note": ""}
+    try:
+        ucfg = REGISTRY.get(universe).config
+        region = getattr(ucfg, "region", None)
+        out["region"] = region
+        fin = pd.Timestamp.today().normalize()
+        deb = fin - pd.DateOffset(months=24)
+        fac = REGISTRY.get(universe).get_ff5_factors(
+            deb.strftime("%Y-%m-%d"), fin.strftime("%Y-%m-%d"), cfg=cfg)
+        rf = float(fac["RF"].dropna().iloc[-1]) * 12.0
+        tbl = long_run_premia(cfg)
+        erp = (float(tbl.loc[region, "Mkt-RF"])
+               if (not tbl.empty and region in tbl.index) else 0.05)
+        out["risk_free"], out["premium"] = rf, erp
+        out["required_return"] = rf + erp
+        if region == "Japan":
+            out["note"] = ("Japan's own market premium is +2.25% with a "
+                           "standard error of 3.13% over 36 years, t = 0.72 — "
+                           "indistinguishable from zero. The figure here is "
+                           "shrunk toward the pooled mean; treat it as a "
+                           "convention, not a measurement.")
+    except Exception as e:
+        out["note"] = f"could not be computed ({type(e).__name__}); pick one"
+    return out
 
 
 def _fx(de: str, vers: str) -> float:
