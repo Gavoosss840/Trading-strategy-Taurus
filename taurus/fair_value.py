@@ -257,7 +257,8 @@ def fair_value(
                             wacc_from_cost_of_equity)
 
     out: Dict = {"ticker": ticker, "ok": False, "reason": "",
-                 "mode": "required" if required_return is not None else "estimated"}
+                 "mode": "required" if required_return is not None else "estimated",
+                 "band_note": ""}
 
     try:
         ucfg = REGISTRY.get(universe).config
@@ -358,6 +359,18 @@ def fair_value(
             b = 0.67 * brut + 0.33
             src_b = f"{src_b}, Blume {brut:.2f}->{b:.2f}"
         out["beta_source"] = src_b
+        # The wide band is the price of estimating the rate, and a caller
+        # who wanted the narrow one will otherwise just see a number that
+        # looks wrong. Say which mode produced it and how to change it.
+        out["band_note"] = (
+            "estimated-rate mode: the band is wide BY CONSTRUCTION, 15-30%, "
+            "because the discount rate is estimated and carries its own "
+            "error. Pass required_return=... (see suggested_required_return) "
+            "to make the rate your decision instead; the band then falls to "
+            "about 5%.")
+        logger.info(
+            "%s: estimated-rate mode — band will be 15-30%%. Pass "
+            "required_return= for ~5%%.", ticker)
         prem = {}
         try:
             tbl = long_run_premia(cfg)
