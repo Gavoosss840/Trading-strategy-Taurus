@@ -571,9 +571,16 @@ def sector_asset_betas(
     return out
 
 
-FF5_DATASETS = {"US":     "F-F_Research_Data_5_Factors_2x3",
-                "Europe": "Europe_5_Factors",
-                "Japan":  "Japan_5_Factors"}
+# Roughly DISJOINT regions, which is what the shrinkage across them needs.
+# "North America" and "Developed" are deliberately absent: the first
+# contains the US and the second contains all the others, so pooling them
+# would count the same data twice and understate the dispersion the
+# shrinkage weight is built from.
+FF5_DATASETS = {"US":       "F-F_Research_Data_5_Factors_2x3",
+                "Europe":   "Europe_5_Factors",
+                "Japan":    "Japan_5_Factors",
+                "AsiaPac":  "Asia_Pacific_ex_Japan_5_Factors",
+                "Emerging": "Emerging_5_Factors"}
 FF5_PRICED = ("SMB", "HML", "RMW", "CMA")      # market handled separately
 _PREMIA_MEMO: Dict[str, pd.DataFrame] = {}
 
@@ -604,7 +611,7 @@ def long_run_premia(cfg: TaurusConfig = DEFAULT_CONFIG) -> pd.DataFrame:
     tau^2, the dispersion between regions, is itself estimated from three
     observations, so this is a reasonable correction and not an exact one.
     """
-    key = "ff5_long_run_premia_v1"
+    key = "ff5_long_run_premia_v2"
     if key in _PREMIA_MEMO:
         return _PREMIA_MEMO[key]
 

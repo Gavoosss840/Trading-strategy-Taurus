@@ -43,6 +43,38 @@ Toujours `ticker`, `ok`, `reason`. Quand `ok` :
 Il ne renvoie **jamais un nombre nu**. Un prix sans sa fourchette se lit
 comme une mesure, et un flux de trésorerie actualisé n'en est pas une.
 
+## Actions du monde entier
+
+`universe` est devenu **facultatif**. La devise, l'unité de cotation et la
+région se déduisent du suffixe du ticker :
+
+```python
+fair_value("7203.T", required_return=0.10, price=2800.0)      # Tokyo, JPY
+fair_value("NESN.SW", required_return=0.10, price=78.0)       # Zurich, CHF
+fair_value("RELIANCE.NS", required_return=0.10, price=1300.0) # Mumbai, INR
+```
+
+39 places couvertes : Amérique du Nord, zone euro, Suisse, Nordiques, Londres,
+Tel Aviv, Tokyo, Hong Kong, Australie, Nouvelle-Zélande, Singapour, Corée,
+Taïwan, Inde, Brésil, Mexique, Afrique du Sud, Pologne, Turquie, Chine
+continentale. Un suffixe inconnu retombe sur le dollar et la région
+américaine, **avec une note** : une mauvaise devise est un mauvais prix.
+
+Cinq régions de primes, mesurées sur l'historique complet de Kenneth French
+et rétrécies entre elles : US 6,77 %, Europe 6,20 %, Asie-Pacifique hors Japon
+6,65 %, Émergents 6,76 %, Japon 4,82 %.
+
+**Attention aux unités de cotation.** Londres cote en pence, Tel Aviv en
+agorot, Johannesburg en cents : un prix de 964,40 vaut 9,64 livres. La table
+le gère, mais si vous passez `price=` vous-même, passez-le dans la **même**
+unité que la cotation.
+
+**Le taux sans risque reste celui des bons du Trésor américain**, quelle que
+soit la région : les fichiers internationaux de Kenneth French ne portent pas
+de taux local. Il plafonne la croissance perpétuelle et plancher le coût de la
+dette, donc pour une société japonaise ou suisse il faudrait le taux local —
+passez `risk_free=`. Une note le signale à chaque appel hors États-Unis.
+
 ## Le taux à exiger
 
 ```python

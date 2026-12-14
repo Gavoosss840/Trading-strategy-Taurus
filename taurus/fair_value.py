@@ -60,6 +60,77 @@ DEFAUT_D_GROWTH = 0.02
 DEFAUT_D_WACC = 0.01
 
 
+# Currency, minor units per major, and Fama-French region, by Yahoo suffix.
+#
+# DELIBERATELY SEPARATE from universe.SUFFIX_MARKET, which also carries the
+# IBKR exchange code and drives ORDER ROUTING. Valuation needs none of that,
+# and inventing exchange codes I am not certain of would send real orders to
+# the wrong venue. This table cannot affect trading.
+#
+# Minor units matter more than they look: London quotes in pence, Tel Aviv in
+# agorot and Johannesburg in cents, so a price of 964.40 is 9.64 pounds. Get
+# that wrong and every British valuation is off by a factor of a hundred.
+MARCHE_MONDE: Dict[str, tuple] = {
+    "":     ("USD",   1.0, "US"),        # United States
+    ".TO":  ("CAD",   1.0, "US"),        # Toronto — North America
+    ".V":   ("CAD",   1.0, "US"),        # TSX Venture
+    ".L":   ("GBP", 100.0, "Europe"),    # London, in pence
+    ".PA":  ("EUR",   1.0, "Europe"),
+    ".AS":  ("EUR",   1.0, "Europe"),
+    ".BR":  ("EUR",   1.0, "Europe"),
+    ".LS":  ("EUR",   1.0, "Europe"),
+    ".IR":  ("EUR",   1.0, "Europe"),
+    ".DE":  ("EUR",   1.0, "Europe"),
+    ".F":   ("EUR",   1.0, "Europe"),
+    ".MI":  ("EUR",   1.0, "Europe"),
+    ".MC":  ("EUR",   1.0, "Europe"),
+    ".HE":  ("EUR",   1.0, "Europe"),
+    ".VI":  ("EUR",   1.0, "Europe"),
+    ".AT":  ("EUR",   1.0, "Europe"),
+    ".SW":  ("CHF",   1.0, "Europe"),    # SIX Zurich
+    ".ST":  ("SEK",   1.0, "Europe"),    # Stockholm
+    ".OL":  ("NOK",   1.0, "Europe"),    # Oslo
+    ".CO":  ("DKK",   1.0, "Europe"),    # Copenhagen
+    ".TA":  ("ILS", 100.0, "Europe"),    # Tel Aviv, in agorot
+    ".T":   ("JPY",   1.0, "Japan"),     # Tokyo
+    ".HK":  ("HKD",   1.0, "AsiaPac"),
+    ".AX":  ("AUD",   1.0, "AsiaPac"),
+    ".NZ":  ("NZD",   1.0, "AsiaPac"),
+    ".SI":  ("SGD",   1.0, "AsiaPac"),
+    ".KS":  ("KRW",   1.0, "Emerging"),  # Korea
+    ".KQ":  ("KRW",   1.0, "Emerging"),
+    ".TW":  ("TWD",   1.0, "Emerging"),
+    ".TWO": ("TWD",   1.0, "Emerging"),
+    ".NS":  ("INR",   1.0, "Emerging"),  # India
+    ".BO":  ("INR",   1.0, "Emerging"),
+    ".SA":  ("BRL",   1.0, "Emerging"),  # Brazil
+    ".MX":  ("MXN",   1.0, "Emerging"),
+    ".JO":  ("ZAR", 100.0, "Emerging"),  # Johannesburg, in cents
+    ".WA":  ("PLN",   1.0, "Emerging"),
+    ".IS":  ("TRY",   1.0, "Emerging"),
+    ".SS":  ("CNY",   1.0, "Emerging"),  # Shanghai
+    ".SZ":  ("CNY",   1.0, "Emerging"),  # Shenzhen
+}
+
+
+def market_of(ticker: str, universe_cfg=None) -> tuple:
+    """(currency, minor units, region) from the ticker's own suffix.
+
+    Independent of any universe: a dashboard asking about 7203.T or
+    RELIANCE.NS should not have to name one. Falls back to the universe's
+    currency, and to the US region, when the suffix is unknown — and the
+    caller is told, because a wrong currency is a wrong price.
+    """
+    suf = ("." + ticker.partition(".")[2]) if "." in ticker else ""
+    spec = MARCHE_MONDE.get(suf)
+    if spec is not None:
+        return spec
+    ccy = getattr(universe_cfg, "currency", "USD") if universe_cfg else "USD"
+    minor = float(getattr(universe_cfg, "nav_scale", 1.0) or 1.0) \
+        if universe_cfg else 1.0
+    return (ccy, minor, None)
+
+
 def suggested_required_return(universe: str = "sp500",
                               cfg: TaurusConfig = DEFAULT_CONFIG) -> Dict:
     """
@@ -201,7 +272,7 @@ def _beta_du_titre(ticker: str, universe: str, cfg: TaurusConfig) -> Optional[fl
 def fair_value(
     ticker: str,
     *,
-    universe: str = "sp500",
+    universe: Optional[str] = None,
     required_return: Optional[float] = None,
     growth: Optional[float] = None,
     beta: Optional[float] = None,
@@ -251,7 +322,7 @@ def fair_value(
     "fair value 142, band_pct 24" reads as 142 give or take 24%.
     """
     from .data import _fetch_single_fundamental
-    from .universe import REGISTRY, ticker_market
+    from .universe import REGISTRY
     from .valuation import (FF5_PRICED, company_growth, dcf_equity_value,
                             implied_growth, long_run_premia,
                             wacc_from_cost_of_equity)
@@ -260,11 +331,26 @@ def fair_value(
                  "mode": "required" if required_return is not None else "estimated",
                  "band_note": ""}
 
-    try:
-        ucfg = REGISTRY.get(universe).config
-    except Exception as e:
-        out["reason"] = f"unknown universe {universe!r} ({e})"
-        return out
+    # The universe is now a HINT, not a requirement. A dashboard asking
+    # about 7203.T or RELIANCE.NS should not have to name one, and naming
+    # the wrong one used to decide the currency — which decides the price.
+    ucfg = None
+    if universe:
+        try:
+            ucfg = REGISTRY.get(universe).config
+        except Exception as e:
+            out.setdefault("notes", []).append(
+                f"unknown universe {universe!r} ({e}); resolved from the "
+                f"ticker instead")
+    ccy, minor, region = market_of(ticker, ucfg)
+    out["currency"], out["region"] = ccy, region
+    if region is None:
+        region = "US"
+        out["region"] = region
+        out.setdefault("notes", []).append(
+            f"unrecognised suffix in {ticker!r}: {ccy} and the US region "
+            f"assumed. A wrong currency is a wrong price — pass a ticker "
+            f"with a known suffix, or check MARCHE_MONDE.")
 
     if row is None:
         try:
@@ -286,8 +372,6 @@ def fair_value(
         row.get("market_cap", np.nan) or np.nan)
     if not (mc == mc) and price and shares == shares and shares > 0:
         mc = float(price) * shares
-    _sym, ccy, minor, _pri = ticker_market(ticker, ucfg)
-    out["currency"] = ccy
 
     # ── Risk-free ────────────────────────────────────────────────────────
     rf = risk_free
@@ -295,11 +379,26 @@ def fair_value(
         try:
             fin = pd.Timestamp.today().normalize()
             deb = fin - pd.DateOffset(months=24)
-            fac = REGISTRY.get(universe).get_ff5_factors(
-                deb.strftime("%Y-%m-%d"), fin.strftime("%Y-%m-%d"), cfg=cfg)
-            rf = float(fac["RF"].dropna().iloc[-1]) * 12.0
+            from .universe import _download_ff5_region
+            from .valuation import FF5_DATASETS
+            f = _download_ff5_region(
+                FF5_DATASETS.get(region, FF5_DATASETS["US"]),
+                (pd.Timestamp.today() - pd.DateOffset(months=24)
+                 ).strftime("%Y-%m-%d"),
+                pd.Timestamp.today().strftime("%Y-%m-%d"))
+            rf = float(f["RF"].dropna().iloc[-1]) * 12.0
         except Exception:
             rf = float(getattr(cfg, "risk_free_rate", 0.045))
+        # Kenneth French's international files all carry the US one-month
+        # Treasury bill as their risk-free rate, so this is the US rate
+        # whatever the region. It caps perpetual growth and floors the cost
+        # of debt, and for a Japanese or Swiss company both should really
+        # use the local rate. Pass risk_free= to correct it.
+        if region not in (None, "US"):
+            out.setdefault("notes", []).append(
+                f"risk-free is the US T-bill ({rf:.2%}): the Fama-French "
+                f"{region} file carries no local rate. Pass risk_free= for "
+                f"a local one.")
     out["risk_free"] = float(rf)
 
     # ── Cost of equity ───────────────────────────────────────────────────
@@ -315,7 +414,8 @@ def fair_value(
             # Sector pool first: de-levered to business risk, re-levered on
             # this company's own debt. It is the company's beta, from its
             # balance sheet rather than from 40 noisy monthly observations.
-            pool = _pool_sectoriel(universe, cfg) if use_sector_beta else {}
+            pool = (_pool_sectoriel(universe, cfg)
+                    if (use_sector_beta and universe) else {})
             # The sector comes from the POOL, not from the freshly fetched
             # row. A single-ticker fetch reads it from the provider's quote
             # endpoint, which is the first thing throttled — AAPL came back
@@ -337,7 +437,7 @@ def fair_value(
                 b = float(ba) * (1.0 + (1.0 - float(np.clip(tax, 0, .6))) * de)
                 src_b = f"sector {sect or 'global median'} re-levered on D/E {de:.2f}"
         if b is None:
-            b = _beta_du_titre(ticker, universe, cfg)
+            b = _beta_du_titre(ticker, universe, cfg) if universe else None
             src_b = "own 40-month regression"
             if b is not None:
                 out.setdefault("notes", []).append(
@@ -374,7 +474,6 @@ def fair_value(
         prem = {}
         try:
             tbl = long_run_premia(cfg)
-            region = getattr(ucfg, "region", None)
             if not tbl.empty and region in tbl.index:
                 erp = float(tbl.loc[region, "Mkt-RF"])
                 prem = {c: float(tbl.loc[region, c]) for c in FF5_PRICED
@@ -465,6 +564,15 @@ def fair_value(
         par_action = (v / shares, lo / shares, hi / shares)
     elif mc == mc and mc > 0 and px == px:
         par_action = (px * v / mc, px * lo / mc, px * hi / mc)
+
+    # Above three quarters, the price is an assumption about perpetuity
+    # with some arithmetic attached. Toyota priced at 87% terminal, which a
+    # dashboard would otherwise show as a +40% opportunity with a 1.9% band.
+    if part == part and part > 0.75:
+        out.setdefault("notes", []).append(
+            f"terminal value is {part:.0%} of the answer: this price is "
+            f"mostly an assumption about perpetual growth, not about the "
+            f"company's next ten years")
 
     out["equity_value"] = float(v)
     out["market_cap"] = float(mc) if mc == mc else None
