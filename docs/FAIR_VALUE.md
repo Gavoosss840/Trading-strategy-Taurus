@@ -113,6 +113,58 @@ serait plus qu'à −15 %.
 
 Affichez le taux **à côté** du prix, jamais en réglage caché.
 
+## Second avis : le multiple sectoriel
+
+```python
+fair_value("NEE", universe="sp500", required_return=0.09, price=72.0,
+           multiple_fallback=True)
+```
+
+Désactivé par défaut : il télécharge le panel des pairs, ce que le mode
+« taux exigé » évite justement. Activez-le pour les titres où le DCF refuse.
+
+Champs ajoutés : `multiple_ok`, `multiple_fair_value`, `multiple_low`,
+`multiple_high`, `multiple_band_pct`, `multiple_adj_r2`, `multiple_n_peers`,
+`multiple_implied_mult`, `multiple_reason`.
+
+**Ce n'est PAS un mélange 50/50 comme le pratique Goldman.** Mesuré sur tout
+le S&P 500, les caractéristiques n'expliquent rien du multiple : R² de 0,042
+avant effets sectoriels, fourchette ±66 %. L'argument qui plaidait pour —
+une fourchette observée plutôt que postulée — se retourne, puisque le résidu
+observé fait huit à dix fois celui du DCF.
+
+À l'intérieur d'un secteur, la validation croisée un-contre-tous sépare les
+vrais ajustements du sur-ajustement :
+
+| secteur | R² ajusté | hors échantillon | médiane seule |
+|---|---|---|---|
+| Services aux collectivités | 0,72 | **±12 %** | 22 % |
+| Immobilier | 0,62 | **±34 %** | 47 % |
+| Technologie | 0,39 | ±66 % | 83 % |
+| Santé | 0,30 | ±52 % | 61 % |
+| Conso. défensive | 0,23 | ±44 % | 44 % |
+| Industrie | 0,09 | ±42 % | 39 % |
+| Services financiers | **−0,04** | **±296 %** | 62 % |
+
+**Aucun secteur n'est codé en dur.** Le modèle se valide à l'appel et refuse
+s'il ne bat pas la médiane de son secteur d'au moins un dixième. Quatre
+passent aujourd'hui : collectivités, immobilier, technologie, santé.
+
+**Où il sert vraiment** : là où le DCF échoue. NextEra et CBRE sont refusés
+par le DCF et valorisés par le multiple. American Tower est pire que refusée
+— le DCF répond 57 par action contre 190 de cours et 214 au multiple, un
+désaccord de 3,7× dont le DCF ne donne aucun signe. **Quand les deux
+divergent fortement, affichez-le : l'écart est l'information.**
+
+Sur la technologie la fourchette reste à ±66 %, trop large pour servir de
+prix. Affichez-la quand même : elle dit que le marché ne paie pas la
+technologie en fonction de ces caractéristiques.
+
+Les **banques** restent invalorisables par les deux routes. Le DCF dit
+« no EBIT », et le multiple sort à 296 % hors échantillon sur un R² ajusté
+négatif. Ce n'est pas un manque de données, c'est que ni l'un ni l'autre
+n'est l'outil.
+
 ## Paramètres utiles
 
 - `price=` / `market_cap=` — le point de données le plus fragile. Le
