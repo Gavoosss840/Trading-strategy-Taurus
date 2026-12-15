@@ -2156,18 +2156,21 @@ def run_orders(args, cfg) -> None:
     logger.info("=== ORDER SHEET WRITTEN | %d positions%s → %s ===",
                 total, f", {alertes} FLAGGED" if alertes else "", out)
     logger.info(
-        "Take-profit sits at the TARGET PRICE from the valuation leg, with the "
-        "metric, cost of capital and intrinsic value beside it. A name the "
-        "model refuses to value has no take-profit and carries the reason in "
-        "'Sans prix cible' — a fabricated target is worse than none."
+        "The sheet carries a target price per line, from the valuation leg and "
+        "from the discounted cash flow beside it, with the cost of capital and "
+        "the terminal share. It is there to be READ, not placed: this book "
+        "holds no exit orders. A name the model refuses to value carries the "
+        "reason in 'Sans prix cible' or 'Sans prix DCF' — a fabricated target "
+        "is worse than none."
     )
     logger.info(
         "Two things to read with it. The target price moves 3 to 9 points when "
         "the equity risk premium moves from 4%% to 6%%, and nobody can measure "
-        "that premium, so it is a soft level even though the RANKING is stable. "
-        "And the backtest models NEITHER the stop nor the take-profit: it holds "
-        "every position for the full month, so its Sharpe describes a different "
-        "strategy from the one these orders implement."
+        "that premium, so the LEVEL is soft even though the ranking is stable. "
+        "And since the exit orders were removed, the backtest and these orders "
+        "agree: both hold every position for the full month, so its Sharpe "
+        "describes the strategy these orders implement rather than a different "
+        "one."
     )
 
 
