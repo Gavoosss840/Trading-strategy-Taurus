@@ -277,6 +277,7 @@ def fair_value(
     growth: Optional[float] = None,
     beta: Optional[float] = None,
     use_sector_beta: bool = True,
+    multiple_fallback: bool = False,
     blume: bool = True,
     risk_free: Optional[float] = None,
     price: Optional[float] = None,
@@ -534,9 +535,14 @@ def fair_value(
 
     # ── Central value and band ───────────────────────────────────────────
     v, part, raison = dcf_equity_value(row, wacc, g, rf, horizon=horizon)
-    if v != v:
+    dcf_ko = (v != v)
+    if dcf_ko:
+        # Not a return: the sector multiple is the fallback for exactly
+        # this case, and returning here meant it never ran on the names it
+        # exists for. BXP and NEE, both refused by the DCF, came back with
+        # nothing at all.
         out["reason"] = raison or "not valued"
-        return out
+        v = lo = hi = part = float("nan")
 
     # The band is built around the EFFECTIVE growth, after the model's own
     # caps. dcf_equity_value holds growth at min(15%, ROIC) because growth
@@ -557,9 +563,9 @@ def fair_value(
             f"growth capped from {g:.1%} to {g_eff:.1%} "
             f"(cannot exceed ROIC {r0:.1%}, nor 15%)")
 
-    dw = 0.0 if required_return is not None else float(d_wacc)
+    dw = 0.0 if (required_return is not None or dcf_ko) else float(d_wacc)
     vals = []
-    for ddw in ({0.0} if dw == 0 else {-dw, 0.0, dw}):
+    for ddw in (() if dcf_ko else ({0.0} if dw == 0 else {-dw, 0.0, dw})):
         for ddg in (-float(d_growth), 0.0, float(d_growth)):
             w2 = wacc + ddw
             if w2 <= 0:
@@ -622,7 +628,53 @@ def fair_value(
     out["implied_growth"] = float(gi) if gi == gi else None
     out["growth_gap_pts"] = float((gi - g) * 100.0) if gi == gi else None
 
-    out["ok"] = True
+    # ── Second opinion: the sector multiple ──────────────────────────────
+    # Not a blend. Goldman weights a multiple and a DCF equally on internet
+    # names and the dashboard session proposed the same, but measured
+    # across the S&P 500 the characteristics explain almost nothing —
+    # R-squared 0.04, a band of plus or minus 66%. Within a sector it
+    # depends on the sector, and taurus.multiples cross-validates itself,
+    # declining where it cannot beat the sector's median by a tenth.
+    #
+    # Four sectors pass: Utilities at 12%, Real Estate at 34%, Technology
+    # at 66%, Healthcare at 52%. Real Estate is the one that matters, being
+    # exactly where the DCF fails — and where it is worst when it does
+    # answer: American Tower prices at 10.4bn against an 89bn market cap.
+    #
+    # Off by default: it needs the peer panel, which the required-rate mode
+    # otherwise never downloads.
+    if multiple_fallback and universe:
+        try:
+            from .multiples import multiple_value
+            pool = _pool_sectoriel(universe, cfg)
+            fp = pool.get("fundamentals")
+            if fp is not None and len(fp):
+                gs = {t: company_growth(r)[0] for t, r in fp.iterrows()}
+                srow = row
+                if (not str(row.get("sector", "") or "")) and ticker in fp.index:
+                    srow = row.copy()
+                    srow["sector"] = fp.loc[ticker].get("sector", "")
+                m = multiple_value(srow, fp, gs, g, market_cap=mc)
+                out["multiple_ok"] = bool(m.get("ok"))
+                out["multiple_reason"] = m.get("reason", "")
+                if m.get("ok"):
+                    conv = ((minor / shares) if (shares == shares and shares > 0)
+                            else ((px / mc) if (mc == mc and mc > 0
+                                                and px == px) else None))
+                    if conv:
+                        out["multiple_fair_value"] = m["equity_value"] * conv
+                        out["multiple_low"] = m["low"] * conv
+                        out["multiple_high"] = m["high"] * conv
+                    out["multiple_band_pct"] = m["band_pct"]
+                    out["multiple_adj_r2"] = m["adj_r2"]
+                    out["multiple_n_peers"] = m["n_peers"]
+                    out["multiple_implied_mult"] = m["implied_multiple"]
+            else:
+                out["multiple_reason"] = "peer panel unavailable"
+        except Exception as e:
+            out["multiple_reason"] = f"{type(e).__name__}: {e}"
+
+    out["ok"] = not dcf_ko
     return out
 
 
