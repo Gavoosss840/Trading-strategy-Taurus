@@ -64,10 +64,18 @@ Cinq régions de primes, mesurées sur l'historique complet de Kenneth French
 et rétrécies entre elles : US 6,77 %, Europe 6,20 %, Asie-Pacifique hors Japon
 6,65 %, Émergents 6,76 %, Japon 4,82 %.
 
-**Attention aux unités de cotation.** Londres cote en pence, Tel Aviv en
-agorot, Johannesburg en cents : un prix de 964,40 vaut 9,64 livres. La table
-le gère, mais si vous passez `price=` vous-même, passez-le dans la **même**
-unité que la cotation.
+**Unités de cotation — le contrat.** Londres cote en pence, Tel Aviv en
+agorot, Johannesburg en cents : un cours de 964,40 vaut 9,64 livres.
+
+`price=` et les prix renvoyés (`fair_value`, `low`, `high`) sont **tous dans
+l'unité de COTATION**, celle qui s'affiche à l'écran. Passez 2850 pour une
+action londonienne à 2850 pence, et le juste prix revient en pence.
+
+Ça n'a pas toujours été vrai : jusqu'au commit 5bafd55 la fonction renvoyait
+l'unité **principale** — `v / shares` donne des livres — alors que cette page
+demandait l'unité de cotation. Tout appelant qui suivait la documentation se
+trompait d'un facteur 100 sur Londres, Tel Aviv et Johannesburg. Corrigé, et
+vérifié sur SHEL.L et ULVR.L.
 
 **Le taux sans risque reste celui des bons du Trésor américain**, quelle que
 soit la région : les fichiers internationaux de Kenneth French ne portent pas

@@ -371,7 +371,9 @@ def fair_value(
     mc = float(market_cap) if market_cap else float(
         row.get("market_cap", np.nan) or np.nan)
     if not (mc == mc) and price and shares == shares and shares > 0:
-        mc = float(price) * shares
+        # price is in the quote unit; market cap must be in the major one,
+        # the unit the discounted equity value is expressed in.
+        mc = float(price) / max(minor, 1.0) * shares
 
     # ── Risk-free ────────────────────────────────────────────────────────
     rf = risk_free
@@ -408,6 +410,10 @@ def fair_value(
             out["reason"] = (f"required_return {ke:.2%} is at or below the "
                              f"risk-free rate {rf:.2%}")
             return out
+        # No beta is estimated in this mode; say so rather than leave the
+        # field absent, which read as a missing value.
+        out["beta"] = None
+        out["beta_source"] = "not used: the rate was given"
     else:
         b, src_b = beta, "given"
         if b is None:
@@ -500,6 +506,21 @@ def fair_value(
     out["wacc"] = float(wacc)
 
     # ── Growth ───────────────────────────────────────────────────────────
+    # EBIT first: without it nothing can be valued, and reporting "no
+    # growth estimate" for a bank hides the real reason. dcf_equity_value
+    # checks it too, but only after this function has already returned.
+    _ebit = row.get("ebit", np.nan)
+    try:
+        _ebit = float(_ebit)
+    except (TypeError, ValueError):
+        _ebit = float("nan")
+    if _ebit != _ebit:
+        out["reason"] = "no EBIT"
+        return out
+    if _ebit <= 0:
+        out["reason"] = "EBIT not positive"
+        return out
+
     if growth is None:
         g, src = company_growth(row)
         if g != g:
@@ -552,17 +573,26 @@ def fair_value(
         out.setdefault("notes", []).append(
             "band is degenerate: every perturbation hit the same cap")
 
-    # ── Per share ────────────────────────────────────────────────────────
-    # Through shares outstanding when it is known, otherwise through the
-    # ratio to market cap, which is dimensionless and therefore immune to
-    # the pence-versus-pounds trap that catches London.
+    # ── Per share, in the QUOTE unit ─────────────────────────────────────
+    # Everything above works in the MAJOR unit: the provider reports
+    # financials in pounds, and v / shares is therefore a price in pounds.
+    # London quotes in pence. Returning the major unit while the doc told
+    # callers to pass the quote unit made every British, Israeli and South
+    # African answer wrong by a factor of 100 — measured on SHEL.L as an
+    # upside of -98.4% where the right answer is +60.9%. `minor` was
+    # unpacked and never used, which was the whole bug.
+    #
+    # The contract is the QUOTE unit, the one the caller sees on screen, so
+    # the conversion happens here and `price=` needs no adjustment.
     px = float(price) if price else float(row.get("price", np.nan) or np.nan)
     if not (px == px) and mc == mc and shares == shares and shares > 0:
-        px = mc / shares
+        px = mc / shares * minor
     par_action = None
     if shares == shares and shares > 0:
-        par_action = (v / shares, lo / shares, hi / shares)
+        par_action = (v / shares * minor, lo / shares * minor,
+                      hi / shares * minor)
     elif mc == mc and mc > 0 and px == px:
+        # Dimensionless ratio: already in the quote unit, as px is.
         par_action = (px * v / mc, px * lo / mc, px * hi / mc)
 
     # Above three quarters, the price is an assumption about perpetuity
