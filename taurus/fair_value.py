@@ -131,8 +131,123 @@ def market_of(ticker: str, universe_cfg=None) -> tuple:
     return (ccy, minor, None)
 
 
+_PRIME_IMPLICITE: Dict[str, float] = {}
+
+
+def implied_equity_premium(universe: str = "sp500",
+                           cfg: TaurusConfig = DEFAULT_CONFIG,
+                           risk_free: Optional[float] = None) -> Optional[float]:
+    """
+    The equity premium the market is actually applying, solved not measured.
+
+    Bisection on the premium that makes this model's aggregate value equal
+    the universe's aggregate market capitalisation. Damodaran publishes the
+    same object monthly for the S&P 500.
+
+    This is the answer to the level problem, and it turned out to be the
+    whole of it. Measured on the S&P 500: at the historical shrunk premium
+    of 6.77% the model prices the index at 0.64 times its market value, at
+    5% 0.80, at 4% 0.92, and the solution is 3.42%. Not intangibles, not
+    the terminal value, not the model's structure — the discount rate. A
+    premium averaged over 63 years of realised returns is roughly twice
+    what the market is pricing with today.
+
+    What it costs, and the dashboard must say so: calibrating this way
+    REMOVES the model's ability to call the whole market expensive, by
+    construction. The median lands at 1.0x because it was made to. What
+    survives is the cross-section — which companies are cheap or dear
+    against the market's own pricing — and that is what a stock picker
+    needs. A view on the index level is a different question, and this
+    number no longer answers it.
+
+    Returns None when it cannot be solved, rather than a default.
+    """
+    cle = f"{universe}:{risk_free}"
+    if cle in _PRIME_IMPLICITE:
+        return _PRIME_IMPLICITE[cle]
+
+    import numpy as _np
+    from .universe import REGISTRY
+    from .valuation import (company_growth, dcf_equity_value,
+                            wacc_from_cost_of_equity)
+
+    try:
+        udef = REGISTRY.get(universe)
+        fund = udef.get_fundamentals(udef.get_tickers(cfg), cfg)
+    except Exception as e:
+        logger.warning("Implied premium: panel unavailable (%s).", e)
+        return None
+
+    rf = risk_free
+    if rf is None:
+        try:
+            from .universe import _download_ff5_region
+            from .valuation import FF5_DATASETS
+            region = getattr(udef.config, "region", "US")
+            fac = _download_ff5_region(
+                FF5_DATASETS.get(region, FF5_DATASETS["US"]),
+                (pd.Timestamp.today() - pd.DateOffset(months=24)).strftime("%Y-%m-%d"),
+                pd.Timestamp.today().strftime("%Y-%m-%d"))
+            rf = float(fac["RF"].dropna().iloc[-1]) * 12.0
+        except Exception:
+            rf = float(getattr(cfg, "risk_free_rate", 0.045))
+
+    pool = _pool_sectoriel(universe, cfg)
+    betas, b_def = pool.get("betas", {}), (pool.get("defaut") or 1.0)
+
+    lignes = []
+    for t, r in fund.iterrows():
+        mc = float(r.get("market_cap", np.nan) or np.nan)
+        eb = float(r.get("ebit", np.nan) or np.nan)
+        if not (mc == mc and mc > 0 and eb == eb and eb > 0):
+            continue
+        g, _src = company_growth(r)
+        if g != g:
+            continue
+        ba = betas.get(str(r.get("sector", "") or ""), b_def)
+        eq = float(r.get("equity_common", r.get("total_equity", np.nan)) or np.nan)
+        de = (float(np.clip(float(r.get("total_debt", 0) or 0) / eq, 0, 10))
+              if (eq == eq and eq > 0) else 0.0)
+        tax = float(np.clip(float(r.get("effective_tax_rate", 0.25) or 0.25), 0, .6))
+        beta = float(np.clip(0.67 * (ba * (1 + (1 - tax) * de)) + 0.33, 0.2, 3.0))
+        lignes.append((r, mc, beta, g))
+    if len(lignes) < 50:
+        logger.warning("Implied premium: only %d usable names.", len(lignes))
+        return None
+
+    cible = sum(l[1] for l in lignes)
+
+    def _total(erp: float) -> float:
+        tot = 0.0
+        for r, _mc, beta, g in lignes:
+            ke = float(np.clip(rf + beta * erp, rf + 0.02, 0.30))
+            v, _p, _x = dcf_equity_value(
+                r, wacc_from_cost_of_equity(r, ke, rf), g, rf)
+            if v == v:
+                tot += v
+        return tot
+
+    lo, hi = 0.001, 0.20
+    if _total(hi) > cible or _total(lo) < cible:
+        logger.warning("Implied premium: no solution in [0.1%%, 20%%] — the "
+                       "level gap is not the discount rate.")
+        return None
+    for _ in range(30):
+        mid = (lo + hi) / 2.0
+        if _total(mid) > cible:
+            lo = mid
+        else:
+            hi = mid
+    erp = (lo + hi) / 2.0
+    _PRIME_IMPLICITE[cle] = erp
+    logger.info("Implied equity premium for %s: %.2f%% on %d names.",
+                universe, erp * 100, len(lignes))
+    return float(erp)
+
+
 def suggested_required_return(universe: str = "sp500",
-                              cfg: TaurusConfig = DEFAULT_CONFIG) -> Dict:
+                              cfg: TaurusConfig = DEFAULT_CONFIG,
+                              premium: str = "implied") -> Dict:
     """
     A defensible rate to demand, for a dashboard that has to pick one.
 
@@ -168,6 +283,15 @@ def suggested_required_return(universe: str = "sp500",
         tbl = long_run_premia(cfg)
         erp = (float(tbl.loc[region, "Mkt-RF"])
                if (not tbl.empty and region in tbl.index) else 0.05)
+        out["premium_source"] = "historical"
+        if premium == "implied":
+            impl = implied_equity_premium(universe, cfg, risk_free=rf)
+            if impl is not None:
+                erp = impl
+                out["premium_source"] = "implied"
+            else:
+                out["note"] = ("implied premium unsolvable; the historical "
+                               "one is used and will understate every value")
         out["risk_free"], out["premium"] = rf, erp
         out["required_return"] = rf + erp
         if region == "Japan":
