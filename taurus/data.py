@@ -818,6 +818,25 @@ def _fetch_single_fundamental(ticker: str) -> dict:
                 return float(sq.iloc[0]) * (4.0 / len(sq))
             return np.nan
 
+        def _par_exercice(statement: str, names, prefixe: str, rec: dict):
+            """Store one value per fiscal year, newest first, with its date.
+
+            The annual statement is already downloaded — _frame fetches the
+            whole thing and the rest of this function keeps iloc[0]. Keeping
+            each year costs nothing and is the only way to build a panel
+            that is point-in-time: a 2023 balance sheet used to value a
+            stock in 2024 knows nothing the market did not.
+            """
+            s_ = _series(_frame(statement), names)
+            if s_ is None:
+                return
+            for i, (dt, val) in enumerate(list(s_.items())[:4]):
+                try:
+                    rec[f"{prefixe}_fy{i}"] = float(val)
+                    rec[f"fy{i}_date"] = str(getattr(dt, "date", lambda: dt)())
+                except (TypeError, ValueError):
+                    continue
+
         def _trend(statement: str, names):
             """
             Annualised trend growth of an annual series, and how many years it
@@ -961,6 +980,22 @@ def _fetch_single_fundamental(ticker: str) -> dict:
             "balance_sheet", ["Stockholders Equity",
                               "Total Equity Gross Minority Interest"])
 
+        # Per-fiscal-year history, for a point-in-time panel.
+        _par_exercice("income_stmt", ["EBIT", "Operating Income"], "ebit", rec)
+        _par_exercice("income_stmt", ["Net Income Common Stockholders",
+                                      "Net Income"], "ni", rec)
+        _par_exercice("balance_sheet", ["Stockholders Equity",
+                                        "Total Equity Gross Minority Interest"],
+                      "equity", rec)
+        _par_exercice("balance_sheet", ["Total Debt",
+                                        "Long Term Debt And Capital Lease Obligation"],
+                      "debt", rec)
+        _par_exercice("balance_sheet", ["Cash And Cash Equivalents",
+                                        "Cash Cash Equivalents And Short Term Investments"],
+                      "cash", rec)
+        _par_exercice("balance_sheet", ["Ordinary Shares Number", "Share Issued"],
+                      "shares", rec)
+
         capex = _flow("cashflow", ["Capital Expenditure"])
         if op_cf == op_cf and capex == capex:
             rec["fcf"] = op_cf - abs(capex)
@@ -979,7 +1014,10 @@ def _fetch_single_fundamental(ticker: str) -> dict:
                   "effective_tax_rate", "tax_rate", "roe", "roe_normalized",
                   "book_per_share", "shares_outstanding", "fcf",
                   "g_revenue", "g_revenue_n", "g_ebit", "g_ebit_n",
-                  "g_equity", "g_equity_n"):
+                  "g_equity", "g_equity_n",
+                  *[f"{p}_fy{i}" for p in ("ebit", "ni", "equity", "debt",
+                                           "cash", "shares")
+                    for i in range(4)]):
         rec.setdefault(field, np.nan)
     # sector / industry are deliberately NOT defaulted here — see above.
     rec.setdefault("equity_negative", False)
